@@ -1482,6 +1482,7 @@ class _ROCmFABackend:
     Default: _ROCmFABackend
     AOTriton: _ROCmFABackend
     Ck: _ROCmFABackend
+    HipDNN: _ROCmFABackend
 
 # mypy error:
 # Error (MYPY) [misc]
