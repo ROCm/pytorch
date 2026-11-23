@@ -34,6 +34,7 @@ from torch._inductor.heuristics.template.flex_gemm import (
 from torch._inductor.kernel.flex_gemm import lowering
 from torch._inductor.ops_handler import ReductionType
 from torch._inductor.utils import run_and_get_code
+from torch._inductor.virtualized import V
 from torch._subclasses.fake_tensor import is_fake, maybe_get_fake_mode
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import (
@@ -1859,15 +1860,21 @@ class TestFlexGemmAnalysis(TestCase):
         graph.output(graph.call_function(torch.ops.aten.mm.default, (mat1, mat2)))
         graph_module = torch.fx.GraphModule({}, graph)
         expected = object()
+        existing = mock.MagicMock(spec=ir.TemplateBuffer, force_epilogue_fusion=False)
+        template = mock.MagicMock(spec=ir.TemplateBuffer)
+        multi_template = mock.MagicMock(
+            spec=ir.MultiTemplateBuffer, choices=[object()] * 20
+        )
+        fake_graph = SimpleNamespace(buffers=[existing])
 
         def process(lowered_graph, args):
+            fake_graph.buffers += [template, multi_template]
             self.assertTrue(inductor_config.max_autotune)
             self.assertEqual(inductor_config.max_autotune_gemm_backends, "TRITON")
             self.assertEqual(
                 inductor_config.max_autotune_gemm_search_space,
                 "EXHAUSTIVE" if autotune else "DEFAULT",
             )
-            self.assertFalse(inductor_config.benchmark_template_fusion)
             self.assertFalse(inductor_config.pipeline_max_autotune_gemm)
             return expected
 
@@ -1877,6 +1884,7 @@ class TestFlexGemmAnalysis(TestCase):
             ),
             mock.patch.object(lowering, "use_rocm_triton_flex_gemm", return_value=True),
             mock.patch.object(lowering, "process_subgraph_nodes", side_effect=process),
+            V.set_graph_handler(fake_graph),
         ):
             actual = inspect.unwrap(lowering.flex_gemm_lowering)(
                 torch.ops.aten.mm.default,
@@ -1887,6 +1895,13 @@ class TestFlexGemmAnalysis(TestCase):
             )
             self.assertFalse(inductor_config.max_autotune)
         self.assertIs(actual, expected)
+        self.assertFalse(existing.force_epilogue_fusion)
+        self.assertTrue(template.force_epilogue_fusion)
+        self.assertTrue(multi_template.force_epilogue_fusion)
+        self.assertEqual(
+            multi_template.max_template_fusion_benchmarked_choices,
+            20 if autotune else lowering.ROCM_TRITON_FLEX_GEMM_FUSED_CHOICES,
+        )
 
     def test_rocm_triton_flex_gemm_gate(self):
         mm = torch.ops.aten.mm.default
@@ -11974,6 +11989,31 @@ class TestFlexGemmROCmTritonDevice(TestCase):
             lambda a, b: flex_gemm(torch.mm, (a, b), torch.relu), a, b
         )
         self.assertSingleFusedTemplate(code)
+
+    def test_fuses_when_unfused_benchmarks_faster(self):
+        from torch._inductor.scheduler import Scheduler
+
+        a = torch.randn(256, 128, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(128, 192, device="cuda", dtype=torch.bfloat16)
+
+        def slow_fused(self, module, device):
+            return 1e6, ""
+
+        with (
+            mock.patch.object(Scheduler, "benchmark_codegened_module", slow_fused),
+            inductor_config.patch(benchmark_template_fusion=True),
+        ):
+            with inductor_config.patch(max_autotune_gemm_backends="TRITON"):
+                code = self.compileAndCompare(
+                    lambda a, b: torch.relu(a @ b), a, b, mode="max-autotune"
+                )
+            kernels = re.findall(r"^\s*(triton_\w+)\.run\(", code, re.MULTILINE)
+            self.assertEqual(len(kernels), 2, kernels)
+
+            code = self.compileAndCompare(
+                lambda a, b: flex_gemm(torch.mm, (a, b), torch.relu), a, b
+            )
+            self.assertSingleFusedTemplate(code)
 
     def test_addmm_alpha_beta(self):
         bias = torch.randn(192, device="cuda", dtype=torch.bfloat16)

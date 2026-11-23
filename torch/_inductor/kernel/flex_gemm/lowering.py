@@ -143,6 +143,9 @@ ROCM_TRITON_FLEX_GEMM_OPS = OrderedSet(
 ROCM_TRITON_FLEX_GEMM_DTYPES = OrderedSet(
     [torch.float16, torch.bfloat16, torch.float32]
 )
+# GEMM configs benchmarked with the fused epilogue when autotune=False; the
+# fastest unfused config is often a poor fit once the epilogue is inside it.
+ROCM_TRITON_FLEX_GEMM_FUSED_CHOICES = 8
 
 
 def use_rocm_triton_flex_gemm(
@@ -1350,16 +1353,28 @@ def flex_gemm_lowering(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         autotune = kernel_options.get("autotune", False)
         if not isinstance(autotune, bool):
             raise NotImplementedError("TRITON FlexGEMM autotune must be a bool")
+        from torch._inductor.virtualized import V
+
+        first_new_buffer = len(V.graph.buffers)
         # ROCm ATen GEMMs cannot take the epilogue, so offer only Triton
-        # templates. Skipping the multi-template buffer makes the scheduler
-        # fuse the epilogue unconditionally instead of benchmarking it against
-        # the unfused pair.
+        # templates. Pipelined autotuning cannot benchmark template fusion.
         with config.patch(
             max_autotune=True,
             max_autotune_gemm_backends="TRITON",
             max_autotune_gemm_search_space="EXHAUSTIVE" if autotune else "DEFAULT",
-            benchmark_template_fusion=False,
             pipeline_max_autotune_gemm=False,
         ):
-            return process_subgraph_nodes(subgraph.graph_module, list(args))
+            result = process_subgraph_nodes(subgraph.graph_module, list(args))
+        # Pick the GEMM config by fused timing, and never leave the epilogue
+        # unfused because the unfused pair benchmarks faster.
+        for buffer in V.graph.buffers[first_new_buffer:]:
+            if isinstance(buffer, ir.TemplateBuffer):
+                buffer.force_epilogue_fusion = True
+            if isinstance(buffer, ir.MultiTemplateBuffer):
+                buffer.max_template_fusion_benchmarked_choices = (
+                    len(buffer.choices)
+                    if autotune
+                    else ROCM_TRITON_FLEX_GEMM_FUSED_CHOICES
+                )
+        return result
     return process_subgraph_nodes(subgraph.graph_module, list(args))
