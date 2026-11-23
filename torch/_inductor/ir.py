@@ -6896,6 +6896,11 @@ class TemplateBuffer(OperationBuffer):
         # downstream consumer fusion and store-output producer fusion.
         self.allow_epilogue_fusion: bool | None = None
         self.allow_prologue_fusion: bool | None = None
+        # Fuse consumer epilogues using the fastest fused choice even when the
+        # unfused template and epilogue benchmark faster.
+        self.force_epilogue_fusion: bool = False
+        # Overrides config.max_template_fusion_benchmarked_choices when set.
+        self.max_template_fusion_benchmarked_choices: int | None = None
 
     @property
     def dtype(self) -> torch.dtype:
