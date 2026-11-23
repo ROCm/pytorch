@@ -1851,6 +1851,61 @@ class TestFlexGemmAnalysis(TestCase):
             )
         self.assertIs(actual, expected)
 
+    @parametrize("autotune", (False, True))
+    def test_rocm_triton_backend_restricts_to_triton_templates(self, autotune):
+        graph = torch.fx.Graph()
+        mat1 = graph.placeholder("mat1")
+        mat2 = graph.placeholder("mat2")
+        graph.output(graph.call_function(torch.ops.aten.mm.default, (mat1, mat2)))
+        graph_module = torch.fx.GraphModule({}, graph)
+        expected = object()
+
+        def process(lowered_graph, args):
+            self.assertTrue(inductor_config.max_autotune)
+            self.assertEqual(inductor_config.max_autotune_gemm_backends, "TRITON")
+            self.assertEqual(
+                inductor_config.max_autotune_gemm_search_space,
+                "EXHAUSTIVE" if autotune else "DEFAULT",
+            )
+            self.assertFalse(inductor_config.benchmark_template_fusion)
+            self.assertFalse(inductor_config.pipeline_max_autotune_gemm)
+            return expected
+
+        with (
+            inductor_config.patch(
+                max_autotune=False, max_autotune_gemm_backends="ATEN"
+            ),
+            mock.patch.object(lowering, "use_rocm_triton_flex_gemm", return_value=True),
+            mock.patch.object(lowering, "process_subgraph_nodes", side_effect=process),
+        ):
+            actual = inspect.unwrap(lowering.flex_gemm_lowering)(
+                torch.ops.aten.mm.default,
+                SimpleNamespace(graph_module=graph_module),
+                (object(), object()),
+                {},
+                {"backend": "TRITON", "autotune": autotune},
+            )
+            self.assertFalse(inductor_config.max_autotune)
+        self.assertIs(actual, expected)
+
+    def test_rocm_triton_flex_gemm_gate(self):
+        mm = torch.ops.aten.mm.default
+        graph = torch.fx.Graph()
+        mat1 = graph.placeholder("mat1")
+        mat2 = graph.placeholder("mat2")
+        graph.output(graph.call_function(mm, (mat1, mat2)))
+        graph_module = torch.fx.GraphModule({}, graph)
+        args = (object(), object())
+        use = lowering.use_rocm_triton_flex_gemm
+        with mock.patch.object(torch.version, "hip", None):
+            self.assertFalse(use(mm, graph_module, args))
+        with mock.patch.object(torch.version, "hip", "7.0"):
+            self.assertFalse(
+                use(torch.ops.aten._grouped_mm.default, graph_module, args)
+            )
+            self.assertFalse(use(torch.ops.aten.bmm.default, graph_module, args))
+            self.assertFalse(use(mm, graph_module, args))
+
     @parametrize("pinned", (False, True))
     def test_quack_rejects_unsupported_without_fallback(self, pinned):
         graph = torch.fx.Graph()
@@ -11889,6 +11944,146 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
 instantiate_device_type_tests(
     TestFlexGemmExplicitConfigDevice, globals(), only_for="cuda"
 )
+
+
+@unittest.skipUnless(TEST_CUDA and torch.version.hip, "ROCm GPU required")
+@instantiate_parametrized_tests
+class TestFlexGemmROCmTritonDevice(TestCase):
+    """TRITON FlexGEMM on ROCm lowers to one Triton GEMM template kernel."""
+
+    def compileAndCompare(self, fn, *args, atol=2e-2, rtol=2e-2, **compile_kwargs):
+        torch._dynamo.reset()
+        compiled = torch.compile(
+            fn, backend="inductor", fullgraph=True, **compile_kwargs
+        )
+        actual, (code,) = run_and_get_code(compiled, *args)
+        torch.testing.assert_close(actual, fn(*args), atol=atol, rtol=rtol)
+        return code
+
+    def assertSingleFusedTemplate(self, code):
+        kernels = re.findall(r"^\s*(triton_\w+)\.run\(", code, re.MULTILINE)
+        self.assertEqual(len(kernels), 1, kernels)
+        self.assertTrue(kernels[0].startswith("triton_tem_fused"), kernels)
+        self.assertNotIn("extern_kernels.", code)
+
+    @parametrize("dtype", (torch.bfloat16, torch.float16, torch.float32))
+    def test_mm_pointwise(self, dtype):
+        a = torch.randn(256, 128, device="cuda", dtype=dtype)
+        b = torch.randn(128, 192, device="cuda", dtype=dtype)
+        code = self.compileAndCompare(
+            lambda a, b: flex_gemm(torch.mm, (a, b), torch.relu), a, b
+        )
+        self.assertSingleFusedTemplate(code)
+
+    def test_addmm_alpha_beta(self):
+        bias = torch.randn(192, device="cuda", dtype=torch.bfloat16)
+        a = torch.randn(256, 128, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(128, 192, device="cuda", dtype=torch.bfloat16)
+        code = self.compileAndCompare(
+            lambda bias, a, b: flex_gemm(
+                torch.addmm,
+                (bias, a, b),
+                F.gelu,
+                gemm_kwargs={"alpha": 0.5, "beta": 2.0},
+            ),
+            bias,
+            a,
+            b,
+        )
+        self.assertSingleFusedTemplate(code)
+
+    @parametrize("gemm_op", ("bmm", "baddbmm"))
+    def test_batched(self, gemm_op):
+        a = torch.randn(4, 128, 64, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(4, 64, 96, device="cuda", dtype=torch.bfloat16)
+        if gemm_op == "bmm":
+            args = (a, b)
+        else:
+            args = (torch.randn(4, 128, 96, device="cuda", dtype=torch.bfloat16), a, b)
+        code = self.compileAndCompare(
+            lambda *args: flex_gemm(getattr(torch, gemm_op), args, F.silu), *args
+        )
+        self.assertSingleFusedTemplate(code)
+
+    def test_captures(self):
+        m, n, k = 256, 192, 128
+        a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(k, n, device="cuda", dtype=torch.bfloat16)
+        row = torch.randn(m, 1, device="cuda", dtype=torch.bfloat16)
+        col = torch.randn(n, device="cuda", dtype=torch.bfloat16)
+        tile = torch.randn(m, n, device="cuda", dtype=torch.bfloat16)
+        scalar = torch.tensor(0.25, device="cuda", dtype=torch.float32)
+
+        def fn(a, b, row, col, tile, scalar):
+            return flex_gemm(
+                torch.mm,
+                (a, b),
+                lambda acc: (acc * row + col) * scalar + tile,
+            )
+
+        code = self.compileAndCompare(fn, a, b, row, col, tile, scalar)
+        self.assertSingleFusedTemplate(code)
+
+    def test_aux_and_bool_outputs(self):
+        a = torch.randn(256, 128, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(128, 192, device="cuda", dtype=torch.bfloat16)
+
+        def fn(a, b):
+            return flex_gemm(
+                torch.mm,
+                (a, b),
+                lambda acc: (acc.relu(), acc.to(torch.float32), acc > 0),
+            )
+
+        code = self.compileAndCompare(fn, a, b)
+        self.assertSingleFusedTemplate(code)
+
+    def test_unaligned_transposed_operands(self):
+        a = torch.randn(65, 257, device="cuda", dtype=torch.bfloat16).t()
+        b = torch.randn(129, 65, device="cuda", dtype=torch.bfloat16).t()
+        code = self.compileAndCompare(
+            lambda a, b: flex_gemm(torch.mm, (a, b), torch.tanh), a, b
+        )
+        self.assertSingleFusedTemplate(code)
+
+    def test_dynamic_shapes(self):
+        b = torch.randn(128, 192, device="cuda", dtype=torch.bfloat16)
+        bias = torch.randn(192, device="cuda", dtype=torch.bfloat16)
+
+        def fn(a, b, bias):
+            return flex_gemm(torch.mm, (a, b), lambda acc: torch.relu(acc + bias))
+
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True, dynamic=True)
+        for m in (64, 200):
+            a = torch.randn(m, 128, device="cuda", dtype=torch.bfloat16)
+            actual, (code,) = run_and_get_code(compiled, a, b, bias)
+            torch.testing.assert_close(actual, fn(a, b, bias), atol=2e-2, rtol=2e-2)
+            self.assertSingleFusedTemplate(code)
+
+    def test_reduction_epilogue_keeps_triton_template(self):
+        # Reductions cannot fuse into Triton templates; the GEMM still must not
+        # fall back to an extern kernel.
+        a = torch.randn(256, 128, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(128, 192, device="cuda", dtype=torch.bfloat16)
+
+        def fn(a, b):
+            return flex_gemm(torch.mm, (a, b), lambda acc: (acc, acc.abs().amax(dim=1)))
+
+        code = self.compileAndCompare(fn, a, b)
+        self.assertIn("triton_tem_fused", code)
+        self.assertNotIn("extern_kernels.", code)
+
+    @parametrize("case", ("float64", "empty"))
+    def test_unsupported_falls_back_to_aten(self, case):
+        dtype = torch.float64 if case == "float64" else torch.bfloat16
+        m = 0 if case == "empty" else 64
+        a = torch.randn(m, 32, device="cuda", dtype=dtype)
+        b = torch.randn(32, 48, device="cuda", dtype=dtype)
+        code = self.compileAndCompare(
+            lambda a, b: flex_gemm(torch.mm, (a, b), torch.relu), a, b
+        )
+        self.assertNotIn("triton_tem_", code)
 
 
 if __name__ == "__main__":

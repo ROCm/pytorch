@@ -2,7 +2,9 @@
 """Lower FlexGEMM HOP bodies and connect epilogue analysis to backend templates.
 
 ``flex_gemm_lowering`` is the main entry point. Non-QUACK dense requests execute
-through ordinary Inductor lowering. Scaled-mm requires the QUACK fused path.
+through ordinary Inductor lowering; on ROCm, TRITON requests restrict that
+lowering to Triton GEMM templates so the epilogue fuses into the GEMM kernel.
+Scaled-mm requires the QUACK fused path.
 See ``lower_quack_flex_gemm`` for the template flow.
 """
 
@@ -45,7 +47,7 @@ from ...lowering import (
     register_lowering,
     view,
 )
-from ...utils import _IntLike, ceildiv, is_bf16x9_matmul
+from ...utils import _IntLike, ceildiv, is_bf16x9_matmul, is_big_gpu
 from ..gemm_epilogue_utils import statically_known_equal, statically_known_shape_equal
 from .constraints import (
     aux_output_shape_error,
@@ -128,6 +130,60 @@ def check_quack_fp32_operand(gemm_arg: TensorBox) -> None:
 def has_flex_gemm_quack() -> bool:
     """Whether the vendored QuACK backend can import its CuTeDSL dependency."""
     return importlib.util.find_spec("cutlass") is not None
+
+
+ROCM_TRITON_FLEX_GEMM_OPS = OrderedSet(
+    [
+        torch.ops.aten.mm.default,
+        torch.ops.aten.addmm.default,
+        torch.ops.aten.bmm.default,
+        torch.ops.aten.baddbmm.default,
+    ]
+)
+ROCM_TRITON_FLEX_GEMM_DTYPES = OrderedSet(
+    [torch.float16, torch.bfloat16, torch.float32]
+)
+
+
+def use_rocm_triton_flex_gemm(
+    gemm_op: Any, graph_module: torch.fx.GraphModule, args: Sequence[Any]
+) -> bool:
+    """Whether a ROCm TRITON FlexGEMM can select a Triton GEMM template.
+
+    The template is the only GEMM choice offered, so reject calls where
+    Inductor's Triton mm/bmm templates would not apply instead of failing
+    autotuning with no valid choices.
+    """
+    if torch.version.hip is None or gemm_op not in ROCM_TRITON_FLEX_GEMM_OPS:
+        return False
+    gemm_nodes = graph_module.graph.find_nodes(op="call_function", target=gemm_op)
+    if len(gemm_nodes) != 1:
+        return False
+    # Dynamic shapes lift SymInt placeholders ahead of the tensors, so map
+    # GEMM operands through the body placeholders rather than by position.
+    placeholder_args = dict(
+        zip(graph_module.graph.find_nodes(op="placeholder"), args, strict=True)
+    )
+    op_spec = FLEX_GEMM_OP_SPECS[gemm_op]
+    operands = gemm_nodes[0].args
+    mat1, mat2 = (
+        placeholder_args.get(operands[index])
+        for index in (op_spec.mat1_index, op_spec.mat2_index)
+    )
+    if not (isinstance(mat1, TensorBox) and isinstance(mat2, TensorBox)):
+        return False
+    device = mat1.get_device_or_error()
+    if device.type != "cuda" or not is_big_gpu(device):
+        return False
+    dtype = mat1.get_dtype()
+    if dtype not in ROCM_TRITON_FLEX_GEMM_DTYPES or mat2.get_dtype() != dtype:
+        return False
+    from torch._inductor.virtualized import V
+
+    return not any(
+        V.graph.sizevars.statically_known_equals(size, 0)
+        for size in (*mat1.get_size(), *mat2.get_size())
+    )
 
 
 # QuACK epilogue captures, aux outputs and local reductions are validated for
@@ -1288,4 +1344,22 @@ def flex_gemm_lowering(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         return lower_quack_flex_gemm(
             body_gemm_op, subgraph, args, gemm_kwargs, kernel_options
         )
+    if backend == "TRITON" and use_rocm_triton_flex_gemm(
+        gemm_op, subgraph.graph_module, args
+    ):
+        autotune = kernel_options.get("autotune", False)
+        if not isinstance(autotune, bool):
+            raise NotImplementedError("TRITON FlexGEMM autotune must be a bool")
+        # ROCm ATen GEMMs cannot take the epilogue, so offer only Triton
+        # templates. Skipping the multi-template buffer makes the scheduler
+        # fuse the epilogue unconditionally instead of benchmarking it against
+        # the unfused pair.
+        with config.patch(
+            max_autotune=True,
+            max_autotune_gemm_backends="TRITON",
+            max_autotune_gemm_search_space="EXHAUSTIVE" if autotune else "DEFAULT",
+            benchmark_template_fusion=False,
+            pipeline_max_autotune_gemm=False,
+        ):
+            return process_subgraph_nodes(subgraph.graph_module, list(args))
     return process_subgraph_nodes(subgraph.graph_module, list(args))
