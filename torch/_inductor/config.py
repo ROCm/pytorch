@@ -1281,6 +1281,17 @@ max_epilogue_benchmarked_choices: int = Config(
     deprecation_message="use max_template_fusion_benchmarked_choices instead",
 )
 
+# Lower TRITON FlexGEMM to Triton GEMM templates with the epilogue always fused,
+# instead of an ATen GEMM followed by a separate epilogue kernel.
+_flex_gemm_triton_fused_epilogue_default = "1" if torch.version.hip else "0"
+flex_gemm_triton_fused_epilogue: bool = (
+    os.environ.get(
+        "TORCHINDUCTOR_FLEX_GEMM_TRITON_FUSED_EPILOGUE",
+        _flex_gemm_triton_fused_epilogue_default,
+    )
+    == "1"
+)
+
 # how many nodes to allow into a single fusion
 max_fusion_size = 64
 

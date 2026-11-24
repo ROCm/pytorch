@@ -1853,7 +1853,7 @@ class TestFlexGemmAnalysis(TestCase):
         self.assertIs(actual, expected)
 
     @parametrize("autotune", (False, True))
-    def test_rocm_triton_backend_restricts_to_triton_templates(self, autotune):
+    def test_triton_fused_epilogue_restricts_to_triton_templates(self, autotune):
         graph = torch.fx.Graph()
         mat1 = graph.placeholder("mat1")
         mat2 = graph.placeholder("mat2")
@@ -1882,7 +1882,9 @@ class TestFlexGemmAnalysis(TestCase):
             inductor_config.patch(
                 max_autotune=False, max_autotune_gemm_backends="ATEN"
             ),
-            mock.patch.object(lowering, "use_rocm_triton_flex_gemm", return_value=True),
+            mock.patch.object(
+                lowering, "use_triton_fused_flex_gemm", return_value=True
+            ),
             mock.patch.object(lowering, "process_subgraph_nodes", side_effect=process),
             V.set_graph_handler(fake_graph),
         ):
@@ -1900,10 +1902,10 @@ class TestFlexGemmAnalysis(TestCase):
         self.assertTrue(multi_template.force_epilogue_fusion)
         self.assertEqual(
             multi_template.max_template_fusion_benchmarked_choices,
-            20 if autotune else lowering.ROCM_TRITON_FLEX_GEMM_FUSED_CHOICES,
+            20 if autotune else lowering.TRITON_FLEX_GEMM_FUSED_CHOICES,
         )
 
-    def test_rocm_triton_flex_gemm_gate(self):
+    def test_triton_fused_flex_gemm_gate(self):
         mm = torch.ops.aten.mm.default
         graph = torch.fx.Graph()
         mat1 = graph.placeholder("mat1")
@@ -1911,10 +1913,10 @@ class TestFlexGemmAnalysis(TestCase):
         graph.output(graph.call_function(mm, (mat1, mat2)))
         graph_module = torch.fx.GraphModule({}, graph)
         args = (object(), object())
-        use = lowering.use_rocm_triton_flex_gemm
-        with mock.patch.object(torch.version, "hip", None):
+        use = lowering.use_triton_fused_flex_gemm
+        with inductor_config.patch(flex_gemm_triton_fused_epilogue=False):
             self.assertFalse(use(mm, graph_module, args))
-        with mock.patch.object(torch.version, "hip", "7.0"):
+        with inductor_config.patch(flex_gemm_triton_fused_epilogue=True):
             self.assertFalse(
                 use(torch.ops.aten._grouped_mm.default, graph_module, args)
             )
@@ -11961,10 +11963,11 @@ instantiate_device_type_tests(
 )
 
 
-@unittest.skipUnless(TEST_CUDA and torch.version.hip, "ROCm GPU required")
+@unittest.skipUnless(TEST_CUDA, "CUDA or ROCm GPU required")
+@inductor_config.patch(flex_gemm_triton_fused_epilogue=True)
 @instantiate_parametrized_tests
-class TestFlexGemmROCmTritonDevice(TestCase):
-    """TRITON FlexGEMM on ROCm lowers to one Triton GEMM template kernel."""
+class TestFlexGemmTritonFusedEpilogueDevice(TestCase):
+    """TRITON FlexGEMM lowers to one Triton GEMM template kernel."""
 
     def compileAndCompare(self, fn, *args, atol=2e-2, rtol=2e-2, **compile_kwargs):
         torch._dynamo.reset()
