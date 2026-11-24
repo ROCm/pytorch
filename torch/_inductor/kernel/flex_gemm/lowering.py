@@ -2,8 +2,9 @@
 """Lower FlexGEMM HOP bodies and connect epilogue analysis to backend templates.
 
 ``flex_gemm_lowering`` is the main entry point. Non-QUACK dense requests execute
-through ordinary Inductor lowering; on ROCm, TRITON requests restrict that
-lowering to Triton GEMM templates so the epilogue fuses into the GEMM kernel.
+through ordinary Inductor lowering; with ``flex_gemm_triton_fused_epilogue``,
+TRITON requests restrict that lowering to Triton GEMM templates so the epilogue
+fuses into the GEMM kernel.
 Scaled-mm requires the QUACK fused path.
 See ``lower_quack_flex_gemm`` for the template flow.
 """
@@ -132,7 +133,7 @@ def has_flex_gemm_quack() -> bool:
     return importlib.util.find_spec("cutlass") is not None
 
 
-ROCM_TRITON_FLEX_GEMM_OPS = OrderedSet(
+TRITON_FLEX_GEMM_OPS = OrderedSet(
     [
         torch.ops.aten.mm.default,
         torch.ops.aten.addmm.default,
@@ -140,24 +141,25 @@ ROCM_TRITON_FLEX_GEMM_OPS = OrderedSet(
         torch.ops.aten.baddbmm.default,
     ]
 )
-ROCM_TRITON_FLEX_GEMM_DTYPES = OrderedSet(
-    [torch.float16, torch.bfloat16, torch.float32]
-)
+TRITON_FLEX_GEMM_DTYPES = OrderedSet([torch.float16, torch.bfloat16, torch.float32])
 # GEMM configs benchmarked with the fused epilogue when autotune=False; the
 # fastest unfused config is often a poor fit once the epilogue is inside it.
-ROCM_TRITON_FLEX_GEMM_FUSED_CHOICES = 8
+TRITON_FLEX_GEMM_FUSED_CHOICES = 8
 
 
-def use_rocm_triton_flex_gemm(
+def use_triton_fused_flex_gemm(
     gemm_op: Any, graph_module: torch.fx.GraphModule, args: Sequence[Any]
 ) -> bool:
-    """Whether a ROCm TRITON FlexGEMM can select a Triton GEMM template.
+    """Whether a TRITON FlexGEMM can lower to a fused Triton GEMM template.
 
     The template is the only GEMM choice offered, so reject calls where
     Inductor's Triton mm/bmm templates would not apply instead of failing
     autotuning with no valid choices.
     """
-    if torch.version.hip is None or gemm_op not in ROCM_TRITON_FLEX_GEMM_OPS:
+    if (
+        not config.flex_gemm_triton_fused_epilogue
+        or gemm_op not in TRITON_FLEX_GEMM_OPS
+    ):
         return False
     gemm_nodes = graph_module.graph.find_nodes(op="call_function", target=gemm_op)
     if len(gemm_nodes) != 1:
@@ -179,7 +181,7 @@ def use_rocm_triton_flex_gemm(
     if device.type != "cuda" or not is_big_gpu(device):
         return False
     dtype = mat1.get_dtype()
-    if dtype not in ROCM_TRITON_FLEX_GEMM_DTYPES or mat2.get_dtype() != dtype:
+    if dtype not in TRITON_FLEX_GEMM_DTYPES or mat2.get_dtype() != dtype:
         return False
     from torch._inductor.virtualized import V
 
@@ -1347,7 +1349,7 @@ def flex_gemm_lowering(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         return lower_quack_flex_gemm(
             body_gemm_op, subgraph, args, gemm_kwargs, kernel_options
         )
-    if backend == "TRITON" and use_rocm_triton_flex_gemm(
+    if backend == "TRITON" and use_triton_fused_flex_gemm(
         gemm_op, subgraph.graph_module, args
     ):
         autotune = kernel_options.get("autotune", False)
@@ -1356,7 +1358,7 @@ def flex_gemm_lowering(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         from torch._inductor.virtualized import V
 
         first_new_buffer = len(V.graph.buffers)
-        # ROCm ATen GEMMs cannot take the epilogue, so offer only Triton
+        # ATen GEMMs cannot take the epilogue, so offer only Triton
         # templates. Pipelined autotuning cannot benchmark template fusion.
         with config.patch(
             max_autotune=True,
@@ -1372,9 +1374,7 @@ def flex_gemm_lowering(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
                 buffer.force_epilogue_fusion = True
             if isinstance(buffer, ir.MultiTemplateBuffer):
                 buffer.max_template_fusion_benchmarked_choices = (
-                    len(buffer.choices)
-                    if autotune
-                    else ROCM_TRITON_FLEX_GEMM_FUSED_CHOICES
+                    len(buffer.choices) if autotune else TRITON_FLEX_GEMM_FUSED_CHOICES
                 )
         return result
     return process_subgraph_nodes(subgraph.graph_module, list(args))
