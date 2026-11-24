@@ -6927,6 +6927,7 @@ class Scheduler:
 
         self.merge_loops()
         self.finalize_multi_template_buffers()
+        self.warn_unfused_forced_epilogues()
         if (
             config.max_autotune_gemm or config.max_autotune
         ) and use_pipelined_autotuning():
@@ -8131,6 +8132,28 @@ class Scheduler:
 
         return False
 
+    def warn_unfused_forced_epilogues(self) -> None:
+        """Warn when a template that requested epilogue fusion has unfused consumers."""
+        for node in self.nodes:
+            template = node.get_template_node() if node.is_template() else None
+            if template is None or not template.force_epilogue_fusion:
+                continue
+            fused_names = node.get_operation_names()
+            unfused = OrderedSet(
+                user.get_name()
+                for user in self.name_to_buf[template.get_name()].users
+                if not user.is_weak
+                and not isinstance(user.node, OutputNode)
+                and user.get_name() not in fused_names
+            )
+            if unfused:
+                log.warning(
+                    "Could not fuse the epilogue into GEMM template %s; %s run as "
+                    "separate kernels",
+                    template.get_name(),
+                    ", ".join(unfused),
+                )
+
     def finalize_multi_template_buffers(self) -> None:
         """
         Finalize a backing choice for MultiTemplateBuffers which did not already have a
@@ -8969,7 +8992,12 @@ class Scheduler:
                                 device,
                             )
                             new_timings[choice] = ms_fused
-                            if ms_fused < min_ms_fused:
+                            # Kernels that spill registers benchmark as inf;
+                            # forced fusion still needs one of them when every
+                            # compiled choice spills.
+                            if ms_fused < min_ms_fused or (
+                                force_fusion and ms_fused_choice is None
+                            ):
                                 min_ms_fused = ms_fused
                                 ms_fused_choice = choice
                     else:

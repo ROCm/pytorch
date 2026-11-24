@@ -434,15 +434,60 @@ def validate_scaled_mm(
     return format_name
 
 
+_ROWWISE = torch.nn.functional.ScalingType.RowWise.value
+# Recipes Inductor's Triton scaled-mm templates apply in the GEMM epilogue.
+TRITON_SCALED_MM_RECIPES = (_TENSORWISE, _ROWWISE)
+TRITON_SCALED_MM_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
+
+
+def validate_triton_scaled_mm(
+    mat_a: torch.Tensor,
+    mat_b: torch.Tensor,
+    scale_a: Sequence[torch.Tensor],
+    scale_b: Sequence[torch.Tensor],
+    recipe_a: Sequence[int],
+    recipe_b: Sequence[int],
+    swizzle_a: Sequence[int],
+    swizzle_b: Sequence[int],
+) -> None:
+    """Validate scaled-mm operands for Inductor's Triton scaled-mm templates."""
+    if not all(
+        len(recipe) == 1 and recipe[0] in TRITON_SCALED_MM_RECIPES
+        for recipe in (recipe_a, recipe_b)
+    ):
+        raise NotImplementedError(
+            "TRITON FlexGEMM scaled-mm requires one TensorWise or RowWise recipe "
+            "per operand"
+        )
+    if any(swizzle != _NO_SWIZZLE for swizzle in (*swizzle_a, *swizzle_b)):
+        raise NotImplementedError("TRITON FlexGEMM scaled-mm requires NO_SWIZZLE")
+    if len(scale_a) != 1 or len(scale_b) != 1:
+        raise NotImplementedError(
+            "TRITON FlexGEMM scaled-mm requires one scale per operand"
+        )
+    if scale_a[0].dtype is not torch.float32 or scale_b[0].dtype is not torch.float32:
+        raise NotImplementedError("TRITON FlexGEMM scaled-mm requires Float32 scales")
+    if (
+        mat_a.dtype not in TRITON_SCALED_MM_DTYPES
+        or mat_b.dtype not in TRITON_SCALED_MM_DTYPES
+    ):
+        raise NotImplementedError(
+            "TRITON FlexGEMM scaled-mm requires float8_e4m3fn or float8_e5m2 data"
+        )
+
+
 def flex_gemm_scaled_mm(
     gemm_args: tuple[Any, ...],
     epilogue_fn: Callable[[Any], Any],
     gemm_kwargs: dict[str, Any],
     kernel_options: dict[str, Any],
 ) -> Any:
-    """Normalize the public scaled-mm call without allowing an unfused fallback."""
-    if kernel_options.get("backend", "TRITON") != "QUACK":
-        raise NotImplementedError("FlexGEMM F.scaled_mm requires backend='QUACK'")
+    """Normalize the public scaled-mm call; QUACK never falls back unfused."""
+    backend = kernel_options.get("backend", "TRITON")
+    if backend not in ("QUACK", "TRITON"):
+        raise NotImplementedError(
+            "FlexGEMM F.scaled_mm requires backend='QUACK' or backend='TRITON'"
+        )
     if len(gemm_args) != 4:
         raise RuntimeError(
             "FlexGEMM F.scaled_mm expects gemm_args=(mat_a, mat_b, scale_a, scale_b)"
@@ -492,9 +537,8 @@ def flex_gemm_scaled_mm(
         raise RuntimeError(
             f"unsupported FlexGEMM F.scaled_mm options: {sorted(options)}"
         )
-    validate_scaled_mm(
-        mat_a, mat_b, scale_a, scale_b, recipe_a, recipe_b, swizzle_a, swizzle_b
-    )
+    validate = validate_scaled_mm if backend == "QUACK" else validate_triton_scaled_mm
+    validate(mat_a, mat_b, scale_a, scale_b, recipe_a, recipe_b, swizzle_a, swizzle_b)
     scale_a_end = 2 + len(scale_a)
     flat_gemm_args = (mat_a, mat_b, *scale_a, *scale_b)
     gemm_kwargs = {"flex_gemm_op": "scaled_mm"}

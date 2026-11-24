@@ -133,62 +133,84 @@ def has_flex_gemm_quack() -> bool:
     return importlib.util.find_spec("cutlass") is not None
 
 
-TRITON_FLEX_GEMM_OPS = OrderedSet(
-    [
-        torch.ops.aten.mm.default,
-        torch.ops.aten.addmm.default,
-        torch.ops.aten.bmm.default,
-        torch.ops.aten.baddbmm.default,
-    ]
-)
-TRITON_FLEX_GEMM_DTYPES = OrderedSet([torch.float16, torch.bfloat16, torch.float32])
+_TRITON_DENSE_DTYPES = OrderedSet([torch.float16, torch.bfloat16, torch.float32])
+# Operand dtypes for which each GEMM op has a Triton template.
+TRITON_FLEX_GEMM_DTYPES = {
+    torch.ops.aten.mm.default: _TRITON_DENSE_DTYPES,
+    torch.ops.aten.addmm.default: _TRITON_DENSE_DTYPES,
+    torch.ops.aten.bmm.default: _TRITON_DENSE_DTYPES,
+    torch.ops.aten.baddbmm.default: _TRITON_DENSE_DTYPES,
+    torch.ops.aten._grouped_mm.default: OrderedSet([torch.bfloat16]),
+    torch.ops.aten._scaled_mm_v2.default: OrderedSet(
+        [torch.float8_e4m3fn, torch.float8_e5m2]
+    ),
+}
 # GEMM configs benchmarked with the fused epilogue when autotune=False; the
 # fastest unfused config is often a poor fit once the epilogue is inside it.
 TRITON_FLEX_GEMM_FUSED_CHOICES = 8
+TRITON_FLEX_GEMM_OPTIONS = OrderedSet(["backend", "autotune"])
 
 
-def use_triton_fused_flex_gemm(
-    gemm_op: Any, graph_module: torch.fx.GraphModule, args: Sequence[Any]
-) -> bool:
-    """Whether a TRITON FlexGEMM can lower to a fused Triton GEMM template.
+def _has_triton_fp8_support() -> bool:
+    if torch.version.hip:
+        from ..mm_grouped import _rocm_gcn_arch, has_rocm_fp8_hardware_support
+
+        # gfx94 only has the FNUZ encodings.
+        return has_rocm_fp8_hardware_support() and not _rocm_gcn_arch().startswith(
+            "gfx94"
+        )
+    return torch.cuda.get_device_capability() >= (8, 9)
+
+
+def triton_fused_flex_gemm_rejection(
+    body_gemm_op: Any, graph_module: torch.fx.GraphModule, args: Sequence[Any]
+) -> str | None:
+    """Why a TRITON FlexGEMM cannot lower to a fused Triton GEMM template.
 
     The template is the only GEMM choice offered, so reject calls where
-    Inductor's Triton mm/bmm templates would not apply instead of failing
-    autotuning with no valid choices.
+    Inductor's Triton GEMM templates would not apply instead of failing
+    autotuning with no valid choices. Returns None when the call is supported.
     """
-    if (
-        not config.flex_gemm_triton_fused_epilogue
-        or gemm_op not in TRITON_FLEX_GEMM_OPS
-    ):
-        return False
-    gemm_nodes = graph_module.graph.find_nodes(op="call_function", target=gemm_op)
+    dtypes = TRITON_FLEX_GEMM_DTYPES.get(body_gemm_op)
+    if dtypes is None:
+        return f"{body_gemm_op} has no fused Triton template"
+    gemm_nodes = graph_module.graph.find_nodes(op="call_function", target=body_gemm_op)
     if len(gemm_nodes) != 1:
-        return False
+        return f"the epilogue body must contain exactly one {body_gemm_op}"
     # Dynamic shapes lift SymInt placeholders ahead of the tensors, so map
     # GEMM operands through the body placeholders rather than by position.
     placeholder_args = dict(
         zip(graph_module.graph.find_nodes(op="placeholder"), args, strict=True)
     )
-    op_spec = FLEX_GEMM_OP_SPECS[gemm_op]
+    op_spec = FLEX_GEMM_OP_SPECS[body_gemm_op]
     operands = gemm_nodes[0].args
     mat1, mat2 = (
         placeholder_args.get(operands[index])
         for index in (op_spec.mat1_index, op_spec.mat2_index)
     )
     if not (isinstance(mat1, TensorBox) and isinstance(mat2, TensorBox)):
-        return False
+        return "GEMM operands must be tensors"
     device = mat1.get_device_or_error()
     if device.type != "cuda" or not is_big_gpu(device):
-        return False
+        return "Triton GEMM templates require a large CUDA or ROCm GPU"
     dtype = mat1.get_dtype()
-    if dtype not in TRITON_FLEX_GEMM_DTYPES or mat2.get_dtype() != dtype:
-        return False
+    if dtype not in dtypes or mat2.get_dtype() not in dtypes:
+        return (
+            f"{body_gemm_op} operands of dtype {dtype} and {mat2.get_dtype()} "
+            "are not supported"
+        )
+    if body_gemm_op is torch.ops.aten._scaled_mm_v2.default and not (
+        _has_triton_fp8_support()
+    ):
+        return "this GPU has no Triton FP8 GEMM support"
     from torch._inductor.virtualized import V
 
-    return not any(
+    if any(
         V.graph.sizevars.statically_known_equals(size, 0)
         for size in (*mat1.get_size(), *mat2.get_size())
-    )
+    ):
+        return "GEMM operands are empty"
+    return None
 
 
 # QuACK epilogue captures, aux outputs and local reductions are validated for
@@ -1305,8 +1327,13 @@ def flex_gemm_lowering(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
     """Dispatch FlexGEMM to ordinary Inductor lowering or the QUACK template."""
     backend = kernel_options.get("backend", "TRITON")
     body_gemm_op = flex_gemm_body_gemm_op(gemm_op, gemm_kwargs)
-    if body_gemm_op is torch.ops.aten._scaled_mm_v2.default and backend != "QUACK":
-        raise NotImplementedError("FlexGEMM F.scaled_mm requires backend='QUACK'")
+    if body_gemm_op is torch.ops.aten._scaled_mm_v2.default and backend not in (
+        "QUACK",
+        "TRITON",
+    ):
+        raise NotImplementedError(
+            "FlexGEMM F.scaled_mm requires backend='QUACK' or backend='TRITON'"
+        )
     if backend == "NVGEMM" and gemm_op in FLEX_GEMM_OP_SPECS:
         mat1 = args[FLEX_GEMM_OP_SPECS[gemm_op].mat1_index]
         if isinstance(mat1, TensorBox) and is_bf16x9_matmul(
@@ -1349,32 +1376,45 @@ def flex_gemm_lowering(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         return lower_quack_flex_gemm(
             body_gemm_op, subgraph, args, gemm_kwargs, kernel_options
         )
-    if backend == "TRITON" and use_triton_fused_flex_gemm(
-        gemm_op, subgraph.graph_module, args
-    ):
-        autotune = kernel_options.get("autotune", False)
-        if not isinstance(autotune, bool):
-            raise NotImplementedError("TRITON FlexGEMM autotune must be a bool")
-        from torch._inductor.virtualized import V
+    unsupported_options = OrderedSet(kernel_options) - TRITON_FLEX_GEMM_OPTIONS
+    if unsupported_options:
+        raise NotImplementedError(
+            f"Unsupported TRITON FlexGEMM options: {unsupported_options}"
+        )
+    autotune = kernel_options.get("autotune", False)
+    if not isinstance(autotune, bool):
+        raise NotImplementedError("TRITON FlexGEMM autotune must be a bool")
+    if not config.flex_gemm_triton_fused_epilogue:
+        return process_subgraph_nodes(subgraph.graph_module, list(args))
+    rejection = triton_fused_flex_gemm_rejection(
+        body_gemm_op, subgraph.graph_module, args
+    )
+    if rejection is not None:
+        warning_once(
+            log,
+            "FlexGEMM TRITON epilogue will not be fused into the GEMM: %s",
+            rejection,
+        )
+        return process_subgraph_nodes(subgraph.graph_module, list(args))
+    from torch._inductor.virtualized import V
 
-        first_new_buffer = len(V.graph.buffers)
-        # ATen GEMMs cannot take the epilogue, so offer only Triton
-        # templates. Pipelined autotuning cannot benchmark template fusion.
-        with config.patch(
-            max_autotune=True,
-            max_autotune_gemm_backends="TRITON",
-            max_autotune_gemm_search_space="EXHAUSTIVE" if autotune else "DEFAULT",
-            pipeline_max_autotune_gemm=False,
-        ):
-            result = process_subgraph_nodes(subgraph.graph_module, list(args))
-        # Pick the GEMM config by fused timing, and never leave the epilogue
-        # unfused because the unfused pair benchmarks faster.
-        for buffer in V.graph.buffers[first_new_buffer:]:
-            if isinstance(buffer, ir.TemplateBuffer):
-                buffer.force_epilogue_fusion = True
-            if isinstance(buffer, ir.MultiTemplateBuffer):
-                buffer.max_template_fusion_benchmarked_choices = (
-                    len(buffer.choices) if autotune else TRITON_FLEX_GEMM_FUSED_CHOICES
-                )
-        return result
-    return process_subgraph_nodes(subgraph.graph_module, list(args))
+    first_new_buffer = len(V.graph.buffers)
+    # ATen GEMMs cannot take the epilogue, so offer only Triton templates.
+    # Pipelined autotuning cannot benchmark template fusion.
+    with config.patch(
+        max_autotune=True,
+        max_autotune_gemm_backends="TRITON",
+        max_autotune_gemm_search_space="EXHAUSTIVE" if autotune else "DEFAULT",
+        pipeline_max_autotune_gemm=False,
+    ):
+        result = process_subgraph_nodes(subgraph.graph_module, list(args))
+    # Pick the GEMM config by fused timing, and never leave the epilogue
+    # unfused because the unfused pair benchmarks faster.
+    for buffer in V.graph.buffers[first_new_buffer:]:
+        if isinstance(buffer, ir.TemplateBuffer):
+            buffer.force_epilogue_fusion = True
+        if isinstance(buffer, ir.MultiTemplateBuffer):
+            buffer.max_template_fusion_benchmarked_choices = (
+                len(buffer.choices) if autotune else TRITON_FLEX_GEMM_FUSED_CHOICES
+            )
+    return result
