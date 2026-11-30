@@ -334,6 +334,18 @@ class FlexKernelOptions(TypedDict, total=False):
     cache. Default: True. The output is the same either way. Forward only; may
     also be given as ``fwd_FLYDSL_HEAD_SLOW_ORDER``."""
 
+    FLYDSL_SPLIT_BACKWARD: NotRequired[bool | None]
+    """Run the FlyDSL backward (``BACKEND="FLYDSL"``) as separate gfx950 dQ and
+    dK/dV kernels ported from AOTriton, for identity score_mod, BF16/FP16 and
+    head dims up to 512. Default: None (unset), which uses them only without a
+    BlockMask. True also allows BlockMasks whose mask_mod is recognized as
+    top-left causal or causal sliding-window. The split kernels compute that
+    mask from the mask_mod and do not read the block lists, so True trusts them
+    to be unchanged from ``create_block_mask``: edited or sparser lists give
+    different results. False always uses the fused backward. Short queries stay
+    fused where faster. Backward only; may also be given as
+    ``bwd_FLYDSL_SPLIT_BACKWARD``."""
+
     FLYDSL_SPLIT_KV: NotRequired[bool | int]
     """Split the KV range of FlyDSL decode (Sq < 128) workgroups across several
     workgroups and merge their partial results in a second kernel, for grids
@@ -2234,6 +2246,7 @@ _FLYDSL_OPTION_DEFAULTS: dict[str, dict[str, bool | int | None]] = {
     "FLYDSL_DUALWAVE_CAUSAL": {"fwd": False},
     "FLYDSL_DUALWAVE_WIDE": {"fwd": False},
     "FLYDSL_HEAD_SLOW_ORDER": {"fwd": True},
+    "FLYDSL_SPLIT_BACKWARD": {"bwd": None},
     "FLYDSL_SPLIT_KV": {"fwd": False},
     "FLYDSL_WIDE_SINGLE_PASS": {"fwd": True, "bwd": False},
 }
@@ -2272,6 +2285,8 @@ def _check_flydsl_options(kernel_options: dict[str, Any]) -> None:
         )
         if name == "FLYDSL_DQ_SLOTS":
             valid, expected = positive_int or value is None, "a positive int or None"
+        elif name == "FLYDSL_SPLIT_BACKWARD":
+            valid, expected = isinstance(value, bool) or value is None, "a bool or None"
         elif name == "FLYDSL_SPLIT_KV":
             valid = isinstance(value, bool) or (
                 positive_int and value <= _FLYDSL_MAX_KV_SPLITS
