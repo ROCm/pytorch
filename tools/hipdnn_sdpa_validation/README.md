@@ -51,4 +51,6 @@ output, and `smoke_engines.txt`.
 
 To test a later commit of the same branch without a full rebuild, when the change is
 confined to sources only `torch_hip` compiles (the hipDNN SDPA arms): `sbatch <cpu-node
-options> "$T/relink.sbatch" <commit>`, then the test jobs again.
+options> "$T/relink.sbatch" <commit>`, then the test jobs again. `relink.sbatch` does not
+re-run hipify, so it refuses a commit range that changes anything else that is built,
+such as `cuda/sdp_utils.cpp` or `cuda/attention_backward.cu`; use `build.sbatch` for those.

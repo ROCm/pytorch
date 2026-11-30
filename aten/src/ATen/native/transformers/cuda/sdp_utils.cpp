@@ -501,25 +501,6 @@ bool check_sm_version(cudaDeviceProp * dprops) {
   return is_gte_lower_bound && is_lte_upper_bound;
 }
 
-#if USE_ROCM_ATTENTION
-// hipDNN's backward has no deterministic mode yet, so under
-// torch.use_deterministic_algorithms(True) inputs that require grad do not
-// take hipDNN.
-bool check_hipdnn_deterministic(sdp_params const& params, bool debug) {
-  auto& ctx = at::globalContext();
-  if (input_requires_grad(params) && ctx.deterministicAlgorithms() &&
-      !ctx.deterministicAlgorithmsWarnOnly()) {
-    if (debug) {
-      TORCH_WARN(
-          "Flash and memory-efficient attention through hipDNN do not offer a "
-          "deterministic backward yet.");
-    }
-    return false;
-  }
-  return true;
-}
-#endif
-
 bool check_flash_attention_hardware_support(sdp_params const& params, bool debug) {
   // Check that the gpu is capable of running flash attention
   using sm80 = SMVersion<8, 0>;
@@ -532,7 +513,7 @@ bool check_flash_attention_hardware_support(sdp_params const& params, bool debug
     // TODO: Flesh out sanity checks
     return true;
   } else if (preferred == at::ROCmFABackend::HipDNN) {
-    return check_hipdnn_deterministic(params, debug);
+    return true;
   } else {
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     if (hipSuccess != aotriton::v2::flash::check_gpu(stream)) {
@@ -595,7 +576,7 @@ bool check_mem_efficient_hardware_support(sdp_params const& params, bool debug) 
     // TODO: Flesh out sanity checks
     return true;
   } else if (preferred == at::ROCmFABackend::HipDNN) {
-    return check_hipdnn_deterministic(params, debug);
+    return true;
   } else {
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     if (hipSuccess != aotriton::v2::flash::check_gpu(stream)) {

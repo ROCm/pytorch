@@ -18,12 +18,14 @@
 #include <hipdnn_frontend.hpp>
 #include <hipdnn_frontend/version.h>
 
+// 0.6.0 is the first version whose native Graph offers deselect_numeric_notes(),
+// which the SDPA backward needs for deterministic mode.
 static_assert(
     HIPDNN_FRONTEND_VERSION_MAJOR * 10000 +
             HIPDNN_FRONTEND_VERSION_MINOR * 100 +
             HIPDNN_FRONTEND_VERSION_PATCH >=
-        400,
-    "hipDNN's frontend is older than 0.4.0, the first version this "
+        600,
+    "hipDNN's frontend is older than 0.6.0, the first version this "
     "integration was validated against.");
 
 #endif // AT_HIPDNN_ENABLED()

@@ -24,6 +24,7 @@
 #include <ATen/ops/zeros.h>
 #endif
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -136,6 +137,8 @@ struct GraphKey {
   bool dbias;
   bool dropout;
   bool rng_dump;
+  // Backward: only engines that claim deterministic results.
+  bool deterministic;
   Alignment alignment;
   int64_t left_bound;
   int64_t right_bound;
@@ -146,6 +149,7 @@ struct GraphKey {
   int64_t dout[3], dq[3], dk[3], dv_[3];
   int64_t bias_dim[4];
   int64_t bias_stride[4];
+  int64_t dbias_stride[4];
   float scale;
   float dropout_p;
 };
@@ -343,8 +347,8 @@ void build_backward(gr::Graph& graph, const GraphKey& key, fe::DataType dt) {
     auto dbias = make_tensor(
         graph, kDBias, "dBias", dt,
         {key.bias_dim[0], key.bias_dim[1], key.bias_dim[2], key.bias_dim[3]},
-        {key.bias_stride[0], key.bias_stride[1], key.bias_stride[2],
-         key.bias_stride[3]});
+        {key.dbias_stride[0], key.dbias_stride[1], key.dbias_stride[2],
+         key.dbias_stride[3]});
     dbias->set_output(true);
     attrs.set_dbias(dbias);
   }
@@ -366,6 +370,10 @@ Plan build_plan(const GraphKey& key, hipdnnHandle_t handle) {
   graph->set_io_data_type(dt)
       .set_intermediate_data_type(fe::DataType::FLOAT)
       .set_compute_data_type(fe::DataType::FLOAT);
+  if (key.deterministic) {
+    // An engine that declares no numerical notes counts as nondeterministic.
+    graph->deselect_numeric_notes({fe::NumericalNote::NONDETERMINISTIC});
+  }
   if (key.backward) {
     build_backward(*graph, key, dt);
   } else {
@@ -391,8 +399,11 @@ Plan build_plan(const GraphKey& key, hipdnnHandle_t handle) {
   }
   TORCH_CHECK(
       err.is_good(),
-      "hipDNN has no SDPA ", key.backward ? "backward" : "forward",
-      " engine for this configuration (dtype ", key.dtype, ", batch ", key.b,
+      key.deterministic
+          ? "SDPA backward through hipDNN does not offer a deterministic algorithm"
+          : key.backward ? "hipDNN has no SDPA backward engine"
+                         : "hipDNN has no SDPA forward engine",
+      " for this configuration (dtype ", key.dtype, ", batch ", key.b,
       ", heads ", key.hq, "/", key.hk, ", seqlen ", key.sq, "/", key.sk,
       ", head dims ", key.d, "/", key.dv, key.ragged ? ", varlen" : "",
       key.bias ? ", bias" : "", key.dbias ? ", dbias" : "",
@@ -499,22 +510,28 @@ void set_shape(
 }
 
 // A broadcast bias dimension (size 1, or an expanded stride of 0) is size 1
-// to hipDNN. The last dimension must be dense. With a bias gradient, the bias
-// is materialized instead: PyTorch's grad_bias has the expanded shape, and
-// hipDNN then never sees a broadcast dBias.
+// to hipDNN, with a packed stride.
+void bias_layout(const at::Tensor& t, int64_t (&dim)[4], int64_t (&stride)[4]) {
+  for (int64_t i = 3; i >= 0; --i) {
+    const bool broadcast = t.size(i) == 1 || t.stride(i) == 0;
+    dim[i] = broadcast ? 1 : t.size(i);
+    stride[i] = !broadcast ? t.stride(i) : (i == 3 ? 1 : dim[i + 1] * stride[i + 1]);
+  }
+}
+
+// The last dimension must be dense and the base 16-byte aligned. With a bias
+// gradient, the bias is materialized instead: PyTorch's grad_bias has the
+// expanded shape, and hipDNN then never sees a broadcast dBias.
 at::Tensor set_bias(GraphKey& key, const at::Tensor& bias, bool with_grad) {
   TORCH_CHECK(bias.dim() == 4, "attn_bias must be 4-D, got ", bias.dim(), "-D");
   TORCH_CHECK(bias.scalar_type() == key.dtype, "attn_bias must have the dtype of query");
   at::Tensor t = with_grad || bias.stride(-1) != 1 ? bias.contiguous() : bias;
+  if (reinterpret_cast<uintptr_t>(t.const_data_ptr()) % 16 != 0) {
+    t = t.clone(at::MemoryFormat::Contiguous);
+  }
   key.bias = true;
   key.dbias = with_grad;
-  for (int64_t i = 3; i >= 0; --i) {
-    const bool broadcast = t.size(i) == 1 || t.stride(i) == 0;
-    key.bias_dim[i] = broadcast ? 1 : t.size(i);
-    key.bias_stride[i] = !broadcast
-        ? t.stride(i)
-        : (i == 3 ? 1 : key.bias_dim[i + 1] * key.bias_stride[i + 1]);
-  }
+  bias_layout(t, key.bias_dim, key.bias_stride);
   return t;
 }
 
@@ -569,12 +586,57 @@ at::Tensor aligned_contiguous(const at::Tensor& t) {
   return reinterpret_cast<uintptr_t>(c.const_data_ptr()) % 16 == 0 ? c : c.clone();
 }
 
-// hipDNN has no deterministic mode yet: its backward is not asked to be
-// deterministic until it can promise it (plan H6).
-void check_not_deterministic(bool deterministic) {
-  TORCH_CHECK(
-      !deterministic,
-      "SDPA backward through hipDNN does not offer a deterministic algorithm yet");
+// hipDNN, like cuDNN, needs 16-byte aligned operands and a positive stride on
+// every axis longer than 1, and on a ragged operand's token axis whatever its
+// length (the stride is the ragged offset multiplier). Broadcast nested
+// tensors and expanded views break both; PyTorch copies such inputs for
+// cuDNN, and so does this. ragged_token_dim is -1 for padded operands.
+at::Tensor hipdnn_operand(const at::Tensor& t, int64_t ragged_token_dim = -1) {
+  bool copy = reinterpret_cast<uintptr_t>(t.const_data_ptr()) % 16 != 0;
+  for (int64_t i = 0; i < t.dim() && !copy; ++i) {
+    copy = t.stride(i) <= 0 && (t.size(i) > 1 || i == ragged_token_dim);
+  }
+  return copy ? t.clone(at::MemoryFormat::Contiguous) : t;
+}
+
+// hipDNN ships no fp32 SDPA kernels whose value head dim differs from the
+// query head dim (ALMIOPEN-3606). The memory-efficient arms zero-pad the
+// smaller head dim to the larger one: scores, softmax and statistics are
+// unchanged (the scale is explicit), and the padded columns of O, dQ, dK and
+// dV are zero and sliced away. Returns the padded head dim, or 0 for none.
+int64_t me_padded_head_dim(const at::Tensor& query, const at::Tensor& value) {
+  const int64_t d = query.size(-1);
+  const int64_t dv = value.size(-1);
+  return query.scalar_type() == at::kFloat && d != dv ? std::max(d, dv) : 0;
+}
+
+// t zero-padded to head dim d, or t itself when its head dim is at least d.
+at::Tensor pad_head(const at::Tensor& t, int64_t d) {
+  if (t.size(-1) >= d) {
+    return t;
+  }
+  auto sizes = t.sizes().vec();
+  sizes.back() = d;
+  at::Tensor padded = at::zeros(sizes, t.options());
+  padded.narrow(-1, 0, t.size(-1)).copy_(t);
+  return padded;
+}
+
+// A zeroed buffer of head dim d for the output dst, or dst itself when its
+// head dim is at least d; unpad_output copies the buffer back.
+at::Tensor pad_output(const at::Tensor& dst, int64_t d) {
+  if (dst.size(-1) >= d) {
+    return dst;
+  }
+  auto sizes = dst.sizes().vec();
+  sizes.back() = d;
+  return at::zeros(sizes, dst.options());
+}
+
+void unpad_output(const at::Tensor& dst, const at::Tensor& buffer) {
+  if (!buffer.is_same(dst)) {
+    dst.copy_(buffer.narrow(-1, 0, dst.size(-1)));
+  }
 }
 
 void check_flash_inputs(
@@ -662,9 +724,9 @@ std::tuple<
     at::Tensor,
     at::Tensor>
 mha_fwd_hipdnn(
-    const at::Tensor& q,
-    const at::Tensor& k,
-    const at::Tensor& v,
+    const at::Tensor& q_in,
+    const at::Tensor& k_in,
+    const at::Tensor& v_in,
     std::optional<at::Tensor>& out_,
     std::optional<at::Tensor>& alibi_slopes_,
     const float p_dropout,
@@ -677,7 +739,10 @@ mha_fwd_hipdnn(
   TORCH_CHECK(
       !alibi_slopes_.has_value(),
       "FlashAttention through hipDNN does not support alibi_slopes");
-  check_flash_inputs(q, k, v);
+  check_flash_inputs(q_in, k_in, v_in);
+  const at::Tensor q = hipdnn_operand(q_in);
+  const at::Tensor k = hipdnn_operand(k_in);
+  const at::Tensor v = hipdnn_operand(v_in);
   c10::cuda::CUDAGuard device_guard(q.device());
 
   const int64_t batch_size = q.size(0);
@@ -750,9 +815,9 @@ std::tuple<
     at::Tensor,
     at::Tensor>
 mha_varlen_fwd_hipdnn(
-    const at::Tensor& q,
-    const at::Tensor& k,
-    const at::Tensor& v,
+    const at::Tensor& q_in,
+    const at::Tensor& k_in,
+    const at::Tensor& v_in,
     std::optional<at::Tensor>& out_,
     const at::Tensor& cu_seqlens_q,
     const at::Tensor& cu_seqlens_k,
@@ -771,11 +836,10 @@ mha_varlen_fwd_hipdnn(
     const std::optional<at::Generator>& gen_) {
   TORCH_CHECK(!block_table_.has_value(), "[ROCm] mha_varlen_fwd: block_table_ must be nullopt");
   TORCH_CHECK(!alibi_slopes_.has_value(), "[ROCm] mha_varlen_fwd: alibi_slopes_ must be nullopt");
-  // hipDNN has no dropout mask dump for packed sequences.
-  TORCH_CHECK(
-      !return_softmax,
-      "FlashAttention through hipDNN cannot return the dropout mask for variable-length inputs");
-  check_flash_inputs(q, k, v);
+  check_flash_inputs(q_in, k_in, v_in);
+  const at::Tensor q = hipdnn_operand(q_in, 0);
+  const at::Tensor k = hipdnn_operand(k_in, 0);
+  const at::Tensor v = hipdnn_operand(v_in, 0);
   c10::cuda::CUDAGuard device_guard(q.device());
 
   const int64_t batch_size = cu_seqlens_q.numel() - 1;
@@ -804,7 +868,16 @@ mha_varlen_fwd_hipdnn(
   // token-major, so it goes through a temporary and one transposing copy.
   at::Tensor softmax_lse =
       at::empty({num_heads, total_q}, q.options().dtype(at::kFloat));
-  at::Tensor debug_mask = at::empty({0, 0, 0, 0}, q.options());
+  // The debug mask is encoded as in mha_fwd_hipdnn. It is zeroed first:
+  // hipDNN leaves the padding beyond each sequence unwritten, which then
+  // reads as dropped.
+  const bool dump_mask = return_softmax && p_dropout > 0.f;
+  at::Tensor debug_mask = dump_mask
+      ? at::zeros(
+            {batch_size, num_heads, int64_t{max_seqlen_q},
+             std::max(int64_t{max_seqlen_k}, int64_t{0})},
+            q.options().dtype(at::kFloat))
+      : at::empty({0, 0, 0, 0}, q.options());
   if (zero_tensors) {
     out.zero_();
     softmax_lse.fill_(-std::numeric_limits<float>::infinity());
@@ -825,7 +898,7 @@ mha_varlen_fwd_hipdnn(
   GraphKeyWrapper key;
   init_key(
       key, false, q, flash_band(is_causal, window_size_left, window_size_right),
-      softmax_scale, p_dropout, false);
+      softmax_scale, p_dropout, dump_mask);
   key.pod.ragged = true;
   // seqused_k is hipDNN's "ragged queries with seq_len_kv alone" form.
   key.pod.seq_len_q = !seqused_k.has_value();
@@ -854,16 +927,22 @@ mha_varlen_fwd_hipdnn(
   if (key.pod.dropout) {
     add_dropout(pack, seed_t, offset_t, q);
   }
+  if (key.pod.rng_dump) {
+    pack[kRngDump] = debug_mask.data_ptr();
+  }
   execute(key, pack, q);
+  if (key.pod.rng_dump) {
+    debug_mask.sub_(0.5);
+  }
   softmax_lse.copy_(lse_token_major.t());
   return {out, q, k, v, softmax_lse, seed_t, offset_t, debug_mask};
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_bwd_hipdnn(
     const at::Tensor& dout,
-    const at::Tensor& q,
-    const at::Tensor& k,
-    const at::Tensor& v,
+    const at::Tensor& q_in,
+    const at::Tensor& k_in,
+    const at::Tensor& v_in,
     const at::Tensor& out,
     const at::Tensor& softmax_lse,
     std::optional<at::Tensor>& dq_,
@@ -881,8 +960,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_bwd_hipdnn(
   TORCH_CHECK(
       !alibi_slopes_.has_value(),
       "FlashAttention through hipDNN does not support alibi_slopes");
-  check_not_deterministic(deterministic);
-  check_flash_inputs(q, k, v);
+  check_flash_inputs(q_in, k_in, v_in);
+  const at::Tensor q = hipdnn_operand(q_in);
+  const at::Tensor k = hipdnn_operand(k_in);
+  const at::Tensor v = hipdnn_operand(v_in);
   TORCH_CHECK(out.scalar_type() == q.scalar_type() && dout.scalar_type() == q.scalar_type(),
       "out and dout must have the dtype of query");
   c10::cuda::CUDAGuard device_guard(q.device());
@@ -920,6 +1001,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_bwd_hipdnn(
   init_key(
       key, true, q, flash_band(is_causal, window_size_left, window_size_right),
       softmax_scale, p_dropout, false);
+  key.pod.deterministic = deterministic;
   set_shape(key.pod, batch_size, num_heads, num_heads_k, seqlen_q, seqlen_k, head_size, head_size);
   set_strides(key.pod.q, q, 1, seqlen_q);
   set_strides(key.pod.k, k, 1, seqlen_k);
@@ -951,9 +1033,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_bwd_hipdnn(
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_varlen_bwd_hipdnn(
     const at::Tensor& dout,
-    const at::Tensor& q,
-    const at::Tensor& k,
-    const at::Tensor& v,
+    const at::Tensor& q_in,
+    const at::Tensor& k_in,
+    const at::Tensor& v_in,
     const at::Tensor& out,
     const at::Tensor& softmax_lse,
     std::optional<at::Tensor>& dq_,
@@ -974,8 +1056,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_varlen_bwd_hipdnn
     const at::Tensor& philox_seed,
     const at::Tensor& philox_offset) {
   TORCH_CHECK(!alibi_slopes_.has_value(), "[ROCm] mha_varlen_bwd: alibi_slopes_ must be nullopt");
-  check_not_deterministic(deterministic);
-  check_flash_inputs(q, k, v);
+  check_flash_inputs(q_in, k_in, v_in);
+  const at::Tensor q = hipdnn_operand(q_in, 0);
+  const at::Tensor k = hipdnn_operand(k_in, 0);
+  const at::Tensor v = hipdnn_operand(v_in, 0);
   TORCH_CHECK(out.scalar_type() == q.scalar_type() && dout.scalar_type() == q.scalar_type(),
       "out and dout must have the dtype of query");
   c10::cuda::CUDAGuard device_guard(q.device());
@@ -1020,6 +1104,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_varlen_bwd_hipdnn
   init_key(
       key, true, q, flash_band(is_causal, window_size_left, window_size_right),
       softmax_scale, p_dropout, false);
+  key.pod.deterministic = deterministic;
   key.pod.ragged = true;
   key.pod.seq_len_q = true;
   key.pod.total_q = total_q;
@@ -1096,9 +1181,9 @@ void init_me_key(
 } // namespace
 
 at::Tensor me_fwd_hipdnn(
-    const at::Tensor& query,
-    const at::Tensor& key,
-    const at::Tensor& value,
+    const at::Tensor& query_in,
+    const at::Tensor& key_in,
+    const at::Tensor& value_in,
     const std::optional<at::Tensor>& bias,
     const std::optional<at::Tensor>& seqstart_q,
     const std::optional<at::Tensor>& seqstart_k,
@@ -1115,15 +1200,21 @@ at::Tensor me_fwd_hipdnn(
   TORCH_CHECK(
       !(varlen && bias.has_value()),
       "Efficient attention through hipDNN does not support a bias with variable-length inputs");
-  const int64_t num_heads = query.size(2);
-  const int64_t batch_size = varlen ? seqstart_q->size(0) - 1 : query.size(0);
-  const int64_t seqlen_q = varlen ? max_seqlen_q : query.size(1);
-  const int64_t seqlen_k = varlen ? max_seqlen_k : key.size(1);
+  const int64_t num_heads = query_in.size(2);
+  const int64_t batch_size = varlen ? seqstart_q->size(0) - 1 : query_in.size(0);
+  const int64_t seqlen_q = varlen ? max_seqlen_q : query_in.size(1);
+  const int64_t seqlen_k = varlen ? max_seqlen_k : key_in.size(1);
+  const int64_t head_dim = me_padded_head_dim(query_in, value_in);
+  const int64_t token_dim = varlen ? 1 : -1;
+  const at::Tensor query = pad_head(hipdnn_operand(query_in, token_dim), head_dim);
+  const at::Tensor key = pad_head(hipdnn_operand(key_in, token_dim), head_dim);
+  const at::Tensor value = pad_head(hipdnn_operand(value_in, token_dim), head_dim);
+  const at::Tensor out_buffer = pad_output(out, head_dim);
 
   GraphKeyWrapper k;
   init_me_key(
-      k, false, query, key, value, out, varlen, batch_size, seqlen_q, seqlen_k,
-      dropout_p, custom_mask_type, softmax_scale);
+      k, false, query, key, value, out_buffer, varlen, batch_size, seqlen_q,
+      seqlen_k, dropout_p, custom_mask_type, softmax_scale);
   at::Tensor bias_t;
   if (bias.has_value()) {
     bias_t = set_bias(k.pod, *bias, /*with_grad=*/false);
@@ -1152,7 +1243,7 @@ at::Tensor me_fwd_hipdnn(
       {kQ, query.data_ptr()},
       {kK, key.data_ptr()},
       {kV, value.data_ptr()},
-      {kO, out.data_ptr()},
+      {kO, out_buffer.data_ptr()},
       {kStats, stats.data_ptr()}};
   if (varlen) {
     add_ragged(pack, *seqstart_q, *seqstart_k, seq_len_q, seq_len_kv);
@@ -1166,6 +1257,7 @@ at::Tensor me_fwd_hipdnn(
     add_dropout(pack, seed, offset, query);
   }
   execute(k, pack, query);
+  unpad_output(out, out_buffer);
 
   if (!compute_logsumexp) {
     return at::empty({batch_size, num_heads, 0}, float_options);
@@ -1181,13 +1273,13 @@ at::Tensor me_fwd_hipdnn(
   return lse;
 }
 
-at::Tensor me_bwd_hipdnn(
+void me_bwd_hipdnn(
     const at::Tensor& grad_out,
-    const at::Tensor& query,
-    const at::Tensor& key,
-    const at::Tensor& value,
+    const at::Tensor& query_in,
+    const at::Tensor& key_in,
+    const at::Tensor& value_in,
     const std::optional<at::Tensor>& bias,
-    const at::Tensor& out,
+    const at::Tensor& out_in,
     const std::optional<at::Tensor>& cu_seqlens_q,
     const std::optional<at::Tensor>& cu_seqlens_k,
     int64_t max_seqlen_q,
@@ -1197,39 +1289,59 @@ at::Tensor me_bwd_hipdnn(
     const at::Tensor& philox_seed,
     const at::Tensor& philox_offset,
     int64_t custom_mask_type,
-    bool bias_requires_grad,
     float softmax_scale,
     at::Tensor& grad_q,
     at::Tensor& grad_k,
-    at::Tensor& grad_v) {
-  auto& ctx = at::globalContext();
-  check_not_deterministic(
-      ctx.deterministicAlgorithms() && !ctx.deterministicAlgorithmsWarnOnly());
+    at::Tensor& grad_v,
+    at::Tensor& grad_bias) {
   const bool varlen = cu_seqlens_q.has_value();
   TORCH_CHECK(
       !(varlen && bias.has_value()),
       "Efficient attention through hipDNN does not support a bias with variable-length inputs");
-  const int64_t num_heads = query.size(2);
-  const int64_t batch_size = varlen ? cu_seqlens_q->size(0) - 1 : query.size(0);
-  const int64_t seqlen_q = varlen ? max_seqlen_q : query.size(1);
-  const int64_t seqlen_k = varlen ? max_seqlen_k : key.size(1);
+  TORCH_CHECK(
+      !grad_bias.defined() || bias.has_value(),
+      "grad_bias is defined but no bias was provided");
+  const int64_t num_heads = query_in.size(2);
+  const int64_t batch_size = varlen ? cu_seqlens_q->size(0) - 1 : query_in.size(0);
+  const int64_t seqlen_q = varlen ? max_seqlen_q : query_in.size(1);
+  const int64_t seqlen_k = varlen ? max_seqlen_k : key_in.size(1);
+  const int64_t head_dim = me_padded_head_dim(query_in, value_in);
+  const int64_t token_dim = varlen ? 1 : -1;
+  const at::Tensor query = pad_head(hipdnn_operand(query_in, token_dim), head_dim);
+  const at::Tensor key = pad_head(hipdnn_operand(key_in, token_dim), head_dim);
+  const at::Tensor value = pad_head(hipdnn_operand(value_in, token_dim), head_dim);
+  const at::Tensor out = pad_head(out_in, head_dim);
+  const at::Tensor dout = pad_head(aligned_contiguous(grad_out), head_dim);
+  const at::Tensor dq = pad_output(grad_q, head_dim);
+  const at::Tensor dk = pad_output(grad_k, head_dim);
+  const at::Tensor dv = pad_output(grad_v, head_dim);
 
   GraphKeyWrapper k;
   init_me_key(
       k, true, query, key, value, out, varlen, batch_size, seqlen_q, seqlen_k,
       dropout_p, custom_mask_type, softmax_scale);
-  const at::Tensor dout = aligned_contiguous(grad_out);
+  auto& ctx = at::globalContext();
+  k.pod.deterministic =
+      ctx.deterministicAlgorithms() && !ctx.deterministicAlgorithmsWarnOnly();
   me_strides(k.pod.dout, dout, varlen, seqlen_q);
-  me_strides(k.pod.dq, grad_q, varlen, seqlen_q);
-  me_strides(k.pod.dk, grad_k, varlen, seqlen_k);
-  me_strides(k.pod.dv_, grad_v, varlen, seqlen_k);
+  me_strides(k.pod.dq, dq, varlen, seqlen_q);
+  me_strides(k.pod.dk, dk, varlen, seqlen_k);
+  me_strides(k.pod.dv_, dv, varlen, seqlen_k);
 
   at::Tensor bias_t;
-  at::Tensor grad_bias;
   if (bias.has_value()) {
-    bias_t = set_bias(k.pod, *bias, bias_requires_grad);
-    if (bias_requires_grad) {
-      grad_bias = at::empty_like(bias_t);
+    bias_t = set_bias(k.pod, *bias, grad_bias.defined());
+    if (grad_bias.defined()) {
+      // The caller allocates grad_bias with its last dimension rounded up to
+      // 16 elements; hipDNN's FlyDSL backward engines need dBias strides that
+      // are multiples of 8 elements.
+      TORCH_CHECK(
+          grad_bias.sizes() == bias_t.sizes() && grad_bias.stride(-1) == 1,
+          "grad_bias has shape ", grad_bias.sizes(), " and strides ",
+          grad_bias.strides(), ", expected shape ", bias_t.sizes(),
+          " with a contiguous last dimension");
+      int64_t dbias_dim[4];
+      bias_layout(grad_bias, dbias_dim, k.pod.dbias_stride);
     }
   }
 
@@ -1263,9 +1375,9 @@ at::Tensor me_bwd_hipdnn(
       {kO, out.data_ptr()},
       {kDO, dout.data_ptr()},
       {kStats, lse.data_ptr()},
-      {kDQ, grad_q.data_ptr()},
-      {kDK, grad_k.data_ptr()},
-      {kDV, grad_v.data_ptr()}};
+      {kDQ, dq.data_ptr()},
+      {kDK, dk.data_ptr()},
+      {kDV, dv.data_ptr()}};
   if (varlen) {
     add_ragged(pack, *cu_seqlens_q, *cu_seqlens_k, seq_len_q, seq_len_kv);
   }
@@ -1281,7 +1393,9 @@ at::Tensor me_bwd_hipdnn(
     add_dropout(pack, seed, offset, query);
   }
   execute(k, pack, query);
-  return grad_bias;
+  unpad_output(grad_q, dq);
+  unpad_output(grad_k, dk);
+  unpad_output(grad_v, dv);
 }
 
 } // namespace pytorch_flash

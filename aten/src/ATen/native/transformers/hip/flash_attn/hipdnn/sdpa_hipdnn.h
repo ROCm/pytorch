@@ -139,10 +139,10 @@ at::Tensor me_fwd_hipdnn(
     const at::Tensor& philox_offset,
     at::Tensor& out);
 
-// Memory-efficient attention backward. Writes grad_q, grad_k and grad_v and
-// returns the bias gradient (full shape, packed), or an undefined tensor
-// without bias_requires_grad.
-at::Tensor me_bwd_hipdnn(
+// Memory-efficient attention backward. Writes grad_q, grad_k and grad_v and,
+// when it is defined, grad_bias: the bias's shape with a contiguous last
+// dimension, as the caller allocates it (last dimension padded to 16).
+void me_bwd_hipdnn(
     const at::Tensor& grad_out,
     const at::Tensor& query,
     const at::Tensor& key,
@@ -158,11 +158,11 @@ at::Tensor me_bwd_hipdnn(
     const at::Tensor& philox_seed,
     const at::Tensor& philox_offset,
     int64_t custom_mask_type,
-    bool bias_requires_grad,
     float softmax_scale,
     at::Tensor& grad_q,
     at::Tensor& grad_k,
-    at::Tensor& grad_v);
+    at::Tensor& grad_v,
+    at::Tensor& grad_bias);
 
 } // namespace pytorch_flash
 
