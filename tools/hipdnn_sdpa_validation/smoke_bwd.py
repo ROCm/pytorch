@@ -167,15 +167,25 @@ def determinism():
     from torch.backends.cuda import SDPAParams, can_use_flash_attention, can_use_efficient_attention
     qg = leaf(2, 4, 128, 64, dtype=torch.float16)
     params = SDPAParams(qg, qg, qg, None, 0.0, False, False)
+    report("default mode: flash takes training", can_use_flash_attention(params, False), "")
     torch.use_deterministic_algorithms(True)
     try:
-        report("deterministic mode: flash declines training",
-               not can_use_flash_attention(params, False), "")
-        report("deterministic mode: mem-eff declines training",
-               not can_use_efficient_attention(params, False), "")
+        report("deterministic mode: flash takes training", can_use_flash_attention(params, False), "")
+        report("deterministic mode: mem-eff takes training", can_use_efficient_attention(params, False), "")
+        # The backward asks hipDNN for engines that claim determinism; without one it must
+        # raise rather than run a nondeterministic engine.
+        for backend in (SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION):
+            q, k, v = (leaf(2, 4, 128, 64, dtype=torch.float16) for _ in range(3))
+            try:
+                with sdpa_kernel([backend]):
+                    F.scaled_dot_product_attention(q, k, v).sum().backward()
+                ok, detail = True, "deterministic engine ran"
+            except RuntimeError as e:
+                ok = "does not offer a deterministic algorithm" in str(e)
+                detail = "declined" if ok else str(e).splitlines()[0]
+            report(f"deterministic mode: {backend.name} backward runs or declines", ok, detail)
     finally:
         torch.use_deterministic_algorithms(False)
-    report("default mode: flash takes training", can_use_flash_attention(params, False), "")
 
 
 def main():
