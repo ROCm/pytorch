@@ -1130,6 +1130,10 @@ def flex_attention_backward(*args, **kwargs):
                 _flydsl_option(kernel_options, "bwd", "FLYDSL_WIDE_SINGLE_PASS"),
             ),
             dq_slot_limit=_flydsl_option(kernel_options, "bwd", "FLYDSL_DQ_SLOTS"),
+            split_backward=cast(
+                bool | None,
+                _flydsl_option(kernel_options, "bwd", "FLYDSL_SPLIT_BACKWARD"),
+            ),
             **mod_kwargs,
         )
 
