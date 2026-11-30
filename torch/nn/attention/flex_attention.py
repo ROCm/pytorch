@@ -311,6 +311,27 @@ class FlexKernelOptions(TypedDict, total=False):
     blocks in parallel, so with few batch-heads halving the copies can double
     the backward time. A cap at or above the pick has no effect."""
 
+    FLYDSL_DUALWAVE_CAUSAL: NotRequired[bool]
+    """Let FlyDSL forwards (``BACKEND="FLYDSL"``) offer the dual-wave forward
+    as an autotuning candidate (``flydsl_enable_autotuning``) for causal
+    BlockMasks. It computes top-left causal attention from the BlockMask's shape
+    alone, so the BlockMask must be the one ``create_block_mask`` builds for
+    that mask_mod: edited or sparser block lists give different results.
+    Default: False. Forward only; may also be given as
+    ``fwd_FLYDSL_DUALWAVE_CAUSAL``."""
+
+    FLYDSL_DUALWAVE_WIDE: NotRequired[bool]
+    """Also offer the FlyDSL dual-wave forward as an autotuning candidate
+    (``flydsl_enable_autotuning``) at QK or V head dims of 160 to 256, which its
+    default 8-wave CTA cannot take, as a 4-wave CTA with one wave per SIMD.
+    Without autotuning, dense prefill (static B and Sq, Sq > 512, more 128-row
+    Q blocks than CUs, no BlockMask, no score_mod) runs the dual-wave forward by
+    default where it is faster, taking the 4-wave CTA at some of these head dims
+    on its own and at all of them with this option. With it set, the main
+    forward also pads Q and O to the padded head dims rather than reading them
+    in place. Default: False. Forward only; may also be given as
+    ``fwd_FLYDSL_DUALWAVE_WIDE``."""
+
     FLYDSL_HEAD_SLOW_ORDER: NotRequired[bool]
     """Let FlyDSL forwards (``BACKEND="FLYDSL"``) without a BlockMask order the
     workgroups of long-sequence grids by head, so that each head's K/V stays in
@@ -2214,6 +2235,8 @@ def _create_empty_block_mask(query: Tensor, key: Tensor) -> BlockMask:
 _FLYDSL_OPTION_DEFAULTS: dict[str, dict[str, bool | int | None]] = {
     "FLYDSL_DQ_ACCUM_FP32": {"bwd": True},
     "FLYDSL_DQ_SLOTS": {"bwd": None},
+    "FLYDSL_DUALWAVE_CAUSAL": {"fwd": False},
+    "FLYDSL_DUALWAVE_WIDE": {"fwd": False},
     "FLYDSL_HEAD_SLOW_ORDER": {"fwd": True},
     "FLYDSL_SPLIT_KV": {"fwd": False},
     "FLYDSL_WIDE_SINGLE_PASS": {"fwd": True, "bwd": False},

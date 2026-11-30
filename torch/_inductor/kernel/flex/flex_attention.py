@@ -427,10 +427,14 @@ def flex_attention(
             subgraph_buffer=subgraph_buffer,
             mask_graph_buffer=mask_graph_buffer,
             write_max_scores=kernel_options.get("OUTPUT_MAX", True),
+            dualwave_causal=_flydsl_option(
+                kernel_options, "fwd", "FLYDSL_DUALWAVE_CAUSAL"
+            ),
             head_slow_order=_flydsl_option(
                 kernel_options, "fwd", "FLYDSL_HEAD_SLOW_ORDER"
             ),
             split_kv=_flydsl_option(kernel_options, "fwd", "FLYDSL_SPLIT_KV"),
+            dualwave_wide=_flydsl_option(kernel_options, "fwd", "FLYDSL_DUALWAVE_WIDE"),
             single_pass=_flydsl_option(
                 kernel_options, "fwd", "FLYDSL_WIDE_SINGLE_PASS"
             ),
