@@ -17,7 +17,11 @@ from torch._higher_order_ops.flex_attention import _resolve_out_dtype
 from torch._inductor.virtualized import V
 from torch._logging import warning_once
 from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
-from torch.nn.attention.flex_attention import _Backend, _LARGE_SPARSE_BLOCK_SIZE
+from torch.nn.attention.flex_attention import (
+    _Backend,
+    _FLYDSL_OPTION_DEFAULTS,
+    _LARGE_SPARSE_BLOCK_SIZE,
+)
 from torch.utils._sympy.functions import CeilDiv, FloorDiv, Max
 
 from ...ir import (
@@ -72,7 +76,11 @@ from .flex_flash_attention import (
     is_trivial_mask_graph,
     is_trivial_score_graph,
 )
-from .flex_flydsl_attention import create_flydsl_flex_attention_kernel
+from .flex_flydsl_attention import (
+    create_flydsl_flex_attention_kernel,
+    lowerable_captures,
+    realize_score_mod_captures,
+)
 from .flex_flydsl_backward import create_flydsl_flex_attention_backward_kernel
 
 
@@ -251,6 +259,15 @@ flex_attention_template = TritonTemplate(
 )
 
 
+def _flydsl_option(kernel_options, direction, name):
+    """FlyDSL kernel option ``name``, preferring its ``direction``-prefixed form
+    (``fwd`` or ``bwd``) like the other kernel options; None counts as unset."""
+    for key in (f"{direction}_{name}", name):
+        if kernel_options.get(key) is not None:
+            return kernel_options[key]
+    return _FLYDSL_OPTION_DEFAULTS[name][direction]
+
+
 @register_lowering(torch.ops.higher_order.flex_attention, type_promotion_kind=None)
 def flex_attention(
     query,
@@ -348,8 +365,9 @@ def flex_attention(
         score_mod_other_buffers = realize_captures_for_cutedsl(score_mod_other_buffers)
         mask_mod_other_buffers = realize_captures_for_cutedsl(mask_mod_other_buffers)
     elif backend == "FLYDSL":
-        score_mod_other_buffers = maybe_realize(score_mod_other_buffers)
+        score_mod_other_buffers = realize_score_mod_captures(score_mod_other_buffers)
         mask_mod_other_buffers = maybe_realize(mask_mod_other_buffers)
+    subgraph_captures = lowerable_captures if backend == "FLYDSL" else list
 
     placeholder_inps = [
         create_placeholder(name, dtype, query.get_device())
@@ -362,7 +380,7 @@ def flex_attention(
         ]
     ]
     subgraph_buffer = build_subgraph_buffer(
-        placeholder_inps + list(score_mod_other_buffers), subgraph
+        placeholder_inps + subgraph_captures(score_mod_other_buffers), subgraph
     )
     freeze_irnodes(subgraph_buffer)
 
@@ -376,7 +394,8 @@ def flex_attention(
         ]
     ]
     mask_graph_buffer = build_subgraph_buffer(
-        mask_graph_placeholder_inps + list(mask_mod_other_buffers), mask_graph
+        mask_graph_placeholder_inps + subgraph_captures(mask_mod_other_buffers),
+        mask_graph,
     )
     freeze_irnodes(mask_graph_buffer)
     # Mark symbols in custom kernel options as static shapes and add guards.
@@ -408,6 +427,13 @@ def flex_attention(
             subgraph_buffer=subgraph_buffer,
             mask_graph_buffer=mask_graph_buffer,
             write_max_scores=kernel_options.get("OUTPUT_MAX", True),
+            head_slow_order=_flydsl_option(
+                kernel_options, "fwd", "FLYDSL_HEAD_SLOW_ORDER"
+            ),
+            split_kv=_flydsl_option(kernel_options, "fwd", "FLYDSL_SPLIT_KV"),
+            single_pass=_flydsl_option(
+                kernel_options, "fwd", "FLYDSL_WIDE_SINGLE_PASS"
+            ),
         )
 
     can_use_decode = _use_flex_decoding(
@@ -1107,8 +1133,8 @@ def flex_attention_backward(*args, **kwargs):
     else:
         kernel_options.setdefault("IS_DIVISIBLE", False)
 
-    if backend == "FLYDSL":
-        flydsl_result = create_flydsl_flex_attention_backward_kernel(
+    def _create_flydsl_backward(score_mod_buffers, **mod_kwargs):
+        return create_flydsl_flex_attention_backward_kernel(
             query,
             key,
             value,
@@ -1121,7 +1147,7 @@ def flex_attention_backward(*args, **kwargs):
             SPARSE_KV_BLOCK_SIZE,
             fw_subgraph=fw_graph,
             mask_graph=mask_graph,
-            score_mod_other_buffers=list(score_mod_other_buffers),
+            score_mod_other_buffers=list(score_mod_buffers),
             mask_mod_other_buffers=list(mask_mod_other_buffers),
             kv_num_blocks=kv_num_blocks,
             kv_indices=kv_indices,
@@ -1129,14 +1155,31 @@ def flex_attention_backward(*args, **kwargs):
             full_kv_indices=full_kv_indices,
             dq_accum_fp32=cast(
                 bool,
-                kernel_options.get(
-                    "bwd_FLYDSL_DQ_ACCUM_FP32",
-                    kernel_options.get("FLYDSL_DQ_ACCUM_FP32", True),
-                ),
+                _flydsl_option(kernel_options, "bwd", "FLYDSL_DQ_ACCUM_FP32"),
             ),
+            single_pass=cast(
+                bool,
+                _flydsl_option(kernel_options, "bwd", "FLYDSL_WIDE_SINGLE_PASS"),
+            ),
+            dq_slot_limit=_flydsl_option(kernel_options, "bwd", "FLYDSL_DQ_SLOTS"),
+            **mod_kwargs,
         )
-        if flydsl_result is not None:
-            return flydsl_result
+
+    score_is_trivial = (
+        is_trivial_score_graph(fw_graph.graph_module)
+        if backend in ("FLYDSL", "FLASH")
+        else None
+    )
+    if backend == "FLYDSL":
+        if score_is_trivial:
+            # An identity score_mod reads none of its captures.
+            flydsl_result = _create_flydsl_backward(())
+            if flydsl_result is not None:
+                return flydsl_result
+        else:
+            score_mod_other_buffers = realize_score_mod_captures(
+                score_mod_other_buffers
+            )
 
     fwd_placeholder_inps = [
         create_placeholder(name, dtype, device)
@@ -1148,8 +1191,13 @@ def flex_attention_backward(*args, **kwargs):
             ("n", torch.int32),
         ]
     ]
+    score_mod_captures = (
+        lowerable_captures(score_mod_other_buffers)
+        if backend == "FLYDSL"
+        else list(score_mod_other_buffers)
+    )
     fw_subgraph_buffer = build_subgraph_buffer(
-        fwd_placeholder_inps + list(score_mod_other_buffers), fw_graph
+        fwd_placeholder_inps + score_mod_captures, fw_graph
     )
     freeze_irnodes(fw_subgraph_buffer)
 
@@ -1165,7 +1213,7 @@ def flex_attention_backward(*args, **kwargs):
     validate_joint_graph(joint_graph.graph_module.graph)
 
     all_joint_outputs = build_subgraph_buffer(
-        joint_placeholder_inps + list(score_mod_other_buffers),
+        joint_placeholder_inps + score_mod_captures,
         joint_graph,
     )
 
@@ -1174,6 +1222,18 @@ def flex_attention_backward(*args, **kwargs):
     joint_outputs = process_joint_outputs(
         all_joint_outputs, len(joint_placeholder_inps)
     )
+
+    if backend == "FLYDSL" and not score_is_trivial:
+        flydsl_result = _create_flydsl_backward(
+            score_mod_other_buffers,
+            fw_subgraph_buffer=fw_subgraph_buffer,
+            joint_outputs=joint_outputs,
+        )
+        if flydsl_result is not None:
+            return flydsl_result
+    if backend == "FLYDSL":
+        # Keep FlyDSL options out of the Triton fallback's kernel key.
+        kernel_options = {k: v for k, v in kernel_options.items() if "FLYDSL_" not in k}
 
     mask_graph_placeholder_inps = [
         create_placeholder(name, dtype, query.get_device())
@@ -1200,7 +1260,6 @@ def flex_attention_backward(*args, **kwargs):
         if grad_logsumexp is not None:
             (grad_logsumexp,) = maybe_realize([grad_logsumexp])
 
-        score_is_trivial = is_trivial_score_graph(fw_graph.graph_module)
         return create_flex_flash_attention_backward_kernel(
             query,
             key,

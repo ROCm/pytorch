@@ -12,6 +12,7 @@ from torch.utils._ordered_set import OrderedSet
 from ... import config
 from ...codecache import code_hash, get_path
 from ...ir import FlyDSLTemplateBuffer
+from ...runtime.flydsl_cache import gpu_arch_name
 from ...scheduler import BaseSchedulerNode, BaseScheduling, SchedulerNode
 from ...select_algorithm import PartialRender
 from ...utils import get_fused_kernel_name, get_kernel_metadata
@@ -29,10 +30,7 @@ def _get_flydsl_device_arch(device_index: int) -> str | None:
         import torch
 
         if torch.cuda.is_available():
-            props = torch.cuda.get_device_properties(device_index)
-            arch = getattr(props, "gcnArchName", None)
-            if arch:
-                return str(arch).split(":", 1)[0]
+            return gpu_arch_name(torch.cuda.get_device_properties(device_index))
     except Exception:
         log.debug("Could not determine FlyDSL GPU arch", exc_info=True)
     return None
@@ -147,6 +145,9 @@ class FlyDSLScheduling(BaseScheduling):
     def _build_precompile_metadata(self, kernel, ftb):
         """Extract concrete tensor metadata for FlyDSL subprocess precompilation."""
         if not kernel._template_signature_defined:
+            return None
+        if kernel.args.sizevars:
+            # The warm call passes tensors only.
             return None
 
         precompile_shapes = {}

@@ -290,12 +290,49 @@ class FlexKernelOptions(TypedDict, total=False):
     affect NVIDIA or Intel selection."""
 
     FLYDSL_DQ_ACCUM_FP32: NotRequired[bool]
-    """Use FP32 for the private dQ accumulation workspace in FlyDSL backward.
-    Specify as ``bwd_FLYDSL_DQ_ACCUM_FP32`` with ``BACKEND="FLYDSL"``.
-    Default: True. False uses BF16 intermediate storage to reduce workspace
-    traffic, rounding after each KV owner and potentially increasing gradient
-    error for long sequences. Both modes use fixed-order, non-atomic accumulation
-    and return gradients in the input dtype. This option does not affect forward."""
+    """Use FP32 for the private dQ accumulation workspace in FlyDSL backward
+    (``BACKEND="FLYDSL"``); may also be given as ``bwd_FLYDSL_DQ_ACCUM_FP32``.
+    Default: True. False uses input-dtype (bf16 or fp16) intermediate storage to
+    reduce workspace traffic, rounding after each KV owner and potentially
+    increasing gradient error for long sequences; with fp16 inputs, partial dQ
+    sums beyond the fp16 range become inf. Both modes use fixed-order,
+    non-atomic accumulation and return gradients in the input dtype. This option
+    does not affect forward."""
+
+    FLYDSL_DQ_SLOTS: NotRequired[int | None]
+    """Cap the private dQ copies of the FlyDSL backward (``BACKEND="FLYDSL"``)
+    at a positive int; may also be given as ``bwd_FLYDSL_DQ_SLOTS``. Default:
+    None (unset), which lets the backward pick enough copies to fill the GPU, at
+    least two past 8 key blocks, within a 16 GiB workspace. Each copy holds dQ of
+    every query head, B * Hq * Sq * D elements in the workspace dtype (see
+    ``FLYDSL_DQ_ACCUM_FP32``): fp32 copies take 2 GiB beyond Triton's footprint
+    at B * Hq = 8, Sq = 32768, D = 128 and 12 GiB at B * Hq = 128, Sq = 65536,
+    D = 192. A cap below that pick saves memory in proportion but runs fewer key
+    blocks in parallel, so with few batch-heads halving the copies can double
+    the backward time. A cap at or above the pick has no effect."""
+
+    FLYDSL_HEAD_SLOW_ORDER: NotRequired[bool]
+    """Let FlyDSL forwards (``BACKEND="FLYDSL"``) without a BlockMask order the
+    workgroups of long-sequence grids by head, so that each head's K/V stays in
+    cache. Default: True. The output is the same either way. Forward only; may
+    also be given as ``fwd_FLYDSL_HEAD_SLOW_ORDER``."""
+
+    FLYDSL_SPLIT_KV: NotRequired[bool | int]
+    """Split the KV range of FlyDSL decode (Sq < 128) workgroups across several
+    workgroups and merge their partial results in a second kernel, for grids
+    too small to fill the GPU. True picks the number of splits; an int from 1
+    to 256 requests that many, fewer when Sk has fewer 128-key blocks, so 1
+    disables splitting.
+    Inputs the split does not support, such as dynamic shapes, run unsplit and
+    log why to the ``perf_hints`` log. Default: False. Forward only; may also be
+    given as ``fwd_FLYDSL_SPLIT_KV``."""
+
+    FLYDSL_WIDE_SINGLE_PASS: NotRequired[bool]
+    """For FlyDSL head dims above 256, compute the attention scores once per
+    tile rather than once per slice of the V head dim, where the kernels support
+    it; results agree up to floating-point rounding. Default: True for the
+    forward, False for the backward; give ``fwd_FLYDSL_WIDE_SINGLE_PASS`` or
+    ``bwd_FLYDSL_WIDE_SINGLE_PASS`` to set one pass."""
 
     # ROCm-specific options
 
@@ -325,13 +362,23 @@ class FlexKernelOptions(TypedDict, total=False):
         - "TRITON": Standard Triton flex_attention kernel
         - "TRITON_DECODE": Triton flex_decoding kernel, only available for short sequence lengths with specific configurations
         - "FLASH": Experimental: Flash Attention kernel (cute-dsl), user needs to have flash installed
-        - "FLYDSL": Experimental FlyDSL FlexAttention forward and backward kernels
-          for BF16 on ROCm gfx950, requiring the optional FlyDSL dependency.
-          Unsupported backward configurations fall back to Triton, including GQA,
-          decode, gradients through LSE, and shapes exceeding the dQ workspace limit.
+        - "FLYDSL": Experimental FlyDSL forward and backward kernels for bf16/fp16
+          on ROCm gfx950, requiring the optional FlyDSL dependency; see the note below.
 
     This option cannot be combined with legacy knobs such as ``FORCE_USE_FLEX_ATTENTION``.
     Raises an error if the requested forward backend cannot be used. Default: "AUTO"
+
+    .. note:: With ``BACKEND="FLYDSL"``:
+
+        - Tensors a ``score_mod`` captures must be float32, bf16 or fp16; 0-d
+          captures of narrower floating-point dtypes are read as float32.
+        - The BlockMask must have 1, Hkv or Hq heads. With GQA, query head ``h``
+          reads row ``h % H`` of an H-head BlockMask, as in Triton's
+          flex_attention kernel.
+        - Unknown or invalid ``FLYDSL_*`` options raise ``ValueError``; other
+          backends ignore them.
+        - Backward configurations FlyDSL does not support fall back to Triton.
+          The backward can use more memory than Triton's; see ``FLYDSL_DQ_SLOTS``.
     """
 
 
@@ -2162,6 +2209,61 @@ def _create_empty_block_mask(query: Tensor, key: Tensor) -> BlockMask:
     )
 
 
+# Each FlyDSL option's default per pass it applies to; a prefix for another
+# pass is an error.
+_FLYDSL_OPTION_DEFAULTS: dict[str, dict[str, bool | int | None]] = {
+    "FLYDSL_DQ_ACCUM_FP32": {"bwd": True},
+    "FLYDSL_DQ_SLOTS": {"bwd": None},
+    "FLYDSL_HEAD_SLOW_ORDER": {"fwd": True},
+    "FLYDSL_SPLIT_KV": {"fwd": False},
+    "FLYDSL_WIDE_SINGLE_PASS": {"fwd": True, "bwd": False},
+}
+
+
+_FLYDSL_MAX_KV_SPLITS = 256
+
+
+def _check_flydsl_options(kernel_options: dict[str, Any]) -> None:
+    """Validate ``FLYDSL_*`` options under ``BACKEND="FLYDSL"``, whose kernels
+    are the only ones that read them; other backends drop them unchecked."""
+    flydsl = kernel_options.get("BACKEND") == "FLYDSL"
+    for key in list(kernel_options):
+        prefix, _, name = key.partition("_")
+        if prefix not in ("fwd", "bwd"):
+            prefix, name = "", key
+        if not name.startswith("FLYDSL_"):
+            continue
+        if not flydsl:
+            del kernel_options[key]
+            continue
+        passes = _FLYDSL_OPTION_DEFAULTS.get(name)
+        if passes is None:
+            raise ValueError(
+                f"Unknown FlyDSL kernel option {key!r}; expected one of "
+                f"{sorted(_FLYDSL_OPTION_DEFAULTS)}"
+            )
+        if prefix and prefix not in passes:
+            raise ValueError(
+                f"{key!r} has no effect: {name} applies only to the "
+                f"{' and '.join(passes)} pass"
+            )
+        value = kernel_options[key]
+        positive_int = (
+            isinstance(value, int) and not isinstance(value, bool) and value >= 1
+        )
+        if name == "FLYDSL_DQ_SLOTS":
+            valid, expected = positive_int or value is None, "a positive int or None"
+        elif name == "FLYDSL_SPLIT_KV":
+            valid = isinstance(value, bool) or (
+                positive_int and value <= _FLYDSL_MAX_KV_SPLITS
+            )
+            expected = f"a bool or an int from 1 to {_FLYDSL_MAX_KV_SPLITS}"
+        else:
+            valid, expected = isinstance(value, bool), "a bool"
+        if not valid:
+            raise ValueError(f"FlyDSL {key} must be {expected}, got {value!r}")
+
+
 def _apply_kernel_options(
     query: Tensor,
     key: Tensor,
@@ -2199,6 +2301,7 @@ def _apply_kernel_options(
         ):
             raise ValueError(f"{name} must be a non-negative int, got {num_xccs!r}")
 
+    _check_flydsl_options(cast(dict[str, Any], kernel_options))
     kernel_options.setdefault("BACKEND", "AUTO")
     kernel_options.setdefault("PRESCALE_QK", False)
     kernel_options.setdefault("ROWS_GUARANTEED_SAFE", False)
