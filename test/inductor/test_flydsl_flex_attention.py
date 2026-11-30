@@ -1358,6 +1358,15 @@ def _as_gfx950():
         yield
 
 
+def _fused_backward():
+    """Route every FlyDSL backward to the fused template."""
+    return mock.patch.object(
+        flex_flydsl_backward,
+        "_get_flydsl_split_backward_config",
+        return_value=(None, "fused backward under test"),
+    )
+
+
 def _bottom_right_mask(seq_q, seq_kv, device, *, batch=1):
     return create_block_mask(
         lambda b, h, q, kv: q + seq_kv - seq_q >= kv,
@@ -1466,6 +1475,8 @@ def _spy_choices(fake_run=None, kinds=("forward", "backward")):
 
     with contextlib.ExitStack() as stack:
         stack.enter_context(_as_gfx950())
+        if "backward" in kinds:
+            stack.enter_context(_fused_backward())
         stack.enter_context(
             mock.patch.object(FlyDSLKernelWrapper, "run", fake_run or mock.DEFAULT)
         )
@@ -1709,6 +1720,14 @@ class TestFlyDSLFlexAttentionConfig(TestCase):
                 ("fwd_FLYDSL_DQ_ACCUM_FP32", True, "applies only to the bwd pass"),
                 name="dq_accum_fp32_wrong_pass",
             ),
+            subtest(
+                ("FLYDSL_SPLIT_BACKWARD", 1, "SPLIT_BACKWARD must be a bool or None"),
+                name="split_backward",
+            ),
+            subtest(
+                ("fwd_FLYDSL_SPLIT_BACKWARD", True, "applies only to the bwd pass"),
+                name="split_backward_wrong_pass",
+            ),
             *(
                 subtest(
                     ("bwd_FLYDSL_DQ_SLOTS", value, "DQ_SLOTS must be a positive int"),
@@ -1895,6 +1914,35 @@ class TestFlyDSLFlexAttentionConfig(TestCase):
             self.assertEqual(
                 flex_attn_utils.runtime_strides(strides, object(), 16), expected
             )
+
+    def test_gfx950_split_backward_row_descriptors(self):
+        if importlib.util.find_spec("flydsl") is None:
+            self.skipTest("requires FlyDSL")
+        from torch._inductor.kernel.vendored_templates.flydsl.kernels import (
+            flex_attn_split_bwd_dq as dq,
+        )
+
+        ctx = SimpleNamespace(
+            lse_tokens_i32=16384,
+            num_head_q=65536,
+            batch_idx=3,
+            q_head_idx=65535,
+            q_row_off=0,
+            LSE=object(),
+            Delta=object(),
+        )
+        with (
+            mock.patch.object(dq.fx, "Index", int),
+            mock.patch.object(dq.ops, "make_buffer_rsrc") as resource,
+        ):
+            dq.BwdDqKernelContext.init_row_inputs(ctx)
+        span = 16384 * 4
+        base = (3 * 65536 + 65535) * span
+        self.assertEqual(
+            [entry.args for entry in resource.call_args_list],
+            [(ctx.LSE, base, span), (ctx.Delta, base, span)],
+        )
+        self.assertEqual((ctx.row_base, ctx.row_oob_off), (0, 16384))
 
     @parametrize(
         "shape,stride,supported,metadata",
@@ -2861,6 +2909,7 @@ class TestFlyDSLFlexAttentionConfig(TestCase):
         )
         with (
             V.set_graph_handler(_fake_graph()),
+            _fused_backward(),
             mock.patch.object(
                 flex_flydsl_backward, "runtime_available", return_value=True
             ),
@@ -2911,6 +2960,7 @@ class TestFlyDSLFlexAttentionConfig(TestCase):
         with contextlib.ExitStack() as stack:
             stack.enter_context(V.set_graph_handler(_fake_graph()))
             stack.enter_context(_as_gfx950())
+            stack.enter_context(_fused_backward())
             patch = functools.partial(mock.patch.object, flex_flydsl_backward)
             stack.enter_context(patch("runtime_available", return_value=True))
             stack.enter_context(patch("maybe_realize", side_effect=lambda x: x))
@@ -3116,12 +3166,13 @@ class _FlyDSLFlexAttentionRuntimeMixin:
         reference_block_mask=None,
         reference_options=None,
         flydsl_options=None,
+        split=False,
     ):
         """``expand_kv`` expands a batch-1 K/V to the query batch in the graph;
         the Triton reference runs on ``reference_block_mask`` (else
         ``block_mask``) with kernel options ``reference_options``, FlyDSL with
-        ``flydsl_options``. FlyDSL uses the fused backward. Returns the FlyDSL
-        Q/K/V gradients."""
+        ``flydsl_options``. FlyDSL takes the split backward with ``split``, else
+        the fused one. Returns the FlyDSL Q/K/V gradients."""
         torch.manual_seed(24)
         grad_output = torch.randn(
             *query.shape[:3], value.size(-1), device=query.device, dtype=query.dtype
@@ -3140,6 +3191,8 @@ class _FlyDSLFlexAttentionRuntimeMixin:
             selected_mask = block_mask
             if backend == "FLYDSL":
                 kernel_options["bwd_FLYDSL_DQ_ACCUM_FP32"] = dq_accum_fp32
+                if split is not None:
+                    kernel_options["FLYDSL_SPLIT_BACKWARD"] = split
                 kernel_options.update(flydsl_options or {})
             elif reference_block_mask is not None:
                 selected_mask = reference_block_mask
@@ -3195,6 +3248,8 @@ class _FlyDSLFlexAttentionRuntimeMixin:
         if (flydsl_options or {}).get("FLYDSL_SPLIT_KV"):
             self.assertIn("kv_splits=KV_SPLITS", code)
         self.assertRegex(backward_code, r"flydsl_fused_\w*flex_attention_backward_")
+        self.assertEqual("build_split_bwd_dq" in backward_code, bool(split))
+        self.assertEqual("build_split_bwd_dkdv" in backward_code, bool(split))
         self.assertNotIn("flydsl_fused_", reference_backward_code)
         if flydsl_options:
             self.assertEqual(
@@ -5711,10 +5766,14 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         results, codes = _dynamic_shape_runs(case, device, "FLYDSL", True)
         graphs = _DYNAMIC_SHAPE_CASES[case][5]
         forward = "fwd_dualwave" if case == "dualwave_tail" else "fwd"
-        for builder in (
-            f"build_flex_attn_{forward}_module",
-            "build_flex_attn_bwd_module",
-        ):
+        _, _, _, mask, score_mod, *_ = _DYNAMIC_SHAPE_CASES[case]
+        # Without a BlockMask or score_mod the backward defaults to the split one.
+        backward = (
+            "build_split_bwd_dq"
+            if mask is None and not score_mod
+            else "build_flex_attn_bwd_module"
+        )
+        for builder in (f"build_flex_attn_{forward}_module", backward):
             self.assertEqual(
                 sum(builder in code for code in codes),
                 graphs,
@@ -7001,12 +7060,238 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         self.assertEqual([plan["dq_partitions"] for plan in plans], [slots])
         self.assertTrue(uncapped and min(uncapped) > slots, uncapped)
 
+    @parametrize(
+        "shape,dims,causal,dtype",
+        [
+            subtest(
+                ((2, 4, 4, 512, 512), (128, 128), False, torch.bfloat16), name="d128"
+            ),
+            subtest(
+                ((2, 4, 4, 1000, 1000), (64, 64), True, torch.bfloat16),
+                name="d64_causal_ragged",
+            ),
+            subtest(
+                ((1, 8, 2, 700, 1300), (96, 96), True, torch.bfloat16),
+                name="d96_gqa_causal_long_kv",
+            ),
+            subtest(
+                ((1, 4, 1, 1300, 700), (128, 128), True, torch.float16),
+                name="mqa_causal_long_q_fp16",
+            ),
+            subtest(
+                ((1, 4, 2, 640, 384), (192, 128), False, torch.bfloat16),
+                name="qk192_v128",
+            ),
+            subtest(
+                ((1, 2, 2, 300, 300), (512, 512), False, torch.bfloat16), name="d512"
+            ),
+            subtest(
+                ((1, 4, 2, 1000, 1000), (128, 128), 300, torch.bfloat16),
+                name="d128_gqa_window_ragged",
+            ),
+        ],
+    )
+    @torch._inductor.config.patch({"fx_graph_cache": False})
+    def test_gfx950_split_backward(self, device, shape, dims, causal, dtype):
+        # An int ``causal`` is a sliding window's lookback.
+        self._require_runtime()
+        batch, q_heads, kv_heads, seq_q, seq_kv = shape
+        query, key, value = _make_qkv(
+            device=device,
+            batch=batch,
+            q_heads=q_heads,
+            kv_heads=kv_heads,
+            seq_q=seq_q,
+            seq_kv=seq_kv,
+            qk_dim=dims[0],
+            v_dim=dims[1],
+            seed=53,
+            dtype=dtype,
+        )
+        block_mask = mask_mod = None
+        if causal is True:
+
+            def mask_mod(b, h, q, kv):
+                return q >= kv
+
+        elif causal:
+
+            def mask_mod(b, h, q, kv):
+                return (q >= kv) & (q - kv < causal)
+
+        if causal:
+            block_mask = create_block_mask(
+                mask_mod, 1, 1, seq_q, seq_kv, device=device, BLOCK_SIZE=128
+            )
+        self._compare_backward(
+            query,
+            key,
+            value,
+            block_mask=block_mask,
+            dq_accum_fp32=True,
+            fp64_mask_mod=mask_mod,
+            split=True,
+        )
+
+    @parametrize("layout", ("transposed", "kv_expanded", "grad_lse"))
+    @torch._inductor.config.patch({"fx_graph_cache": False})
+    def test_gfx950_split_backward_layouts(self, device, layout):
+        self._require_runtime()
+        query, key, value = _make_qkv(
+            device=device,
+            batch=1 if layout == "kv_expanded" else 2,
+            q_heads=4,
+            kv_heads=2,
+            seq_q=640,
+            seq_kv=640,
+            seed=59,
+            transposed=layout == "transposed",
+        )
+        if layout == "kv_expanded":
+            query = query.expand(2, -1, -1, -1).contiguous()
+        self._compare_backward(
+            query,
+            key,
+            value,
+            block_mask=None,
+            dq_accum_fp32=True,
+            grad_lse=layout == "grad_lse",
+            expand_kv=layout == "kv_expanded",
+            split=True,
+        )
+
+    @torch._inductor.config.patch({"fx_graph_cache": False})
+    def test_gfx950_split_backward_dynamic_shapes(self, device):
+        self._require_runtime()
+        torch._dynamo.reset()
+        compiled = torch.compile(
+            lambda q, k, v: flex_attention(
+                q, k, v, enable_gqa=True, kernel_options={"BACKEND": "FLYDSL"}
+            ),
+            dynamic=True,
+            fullgraph=True,
+        )
+        codes = []
+        # 1001 query rows leave a partial 4-row group in the last Q block.
+        for batch, seq_q, seq_kv in ((1, 384, 512), (2, 1001, 777)):
+            query, key, value = (
+                t.requires_grad_()
+                for t in _make_qkv(
+                    device=device,
+                    batch=batch,
+                    q_heads=4,
+                    kv_heads=2,
+                    seq_q=seq_q,
+                    seq_kv=seq_kv,
+                    seed=61,
+                )
+            )
+            grad_output = torch.randn_like(query)
+            # Under dynamic shapes the backward may compile with the forward.
+            output, code = run_and_get_code(compiled, query, key, value)
+            grads, backward_code = run_and_get_code(
+                lambda: torch.autograd.grad(output, (query, key, value), grad_output)
+            )
+            codes += code + backward_code
+            expected = _attention_grads_fp64(
+                query, key, value, grad_output, lambda b, h, q, kv: q >= 0
+            )
+            for grad, expected_grad in zip(grads, expected):
+                error = (grad.double() - expected_grad).norm() / expected_grad.norm()
+                self.assertLess(error.item(), 0.005)
+        codes = "\n".join(codes)
+        self.assertIn("build_split_bwd_dq", codes)
+        self.assertNotIn("build_flex_attn_bwd_module", codes)
+
+    @torch._inductor.config.patch({"fx_graph_cache": False})
+    def test_gfx950_split_backward_ignores_dq_workspace_limit(self, device):
+        self._require_runtime()
+        torch._dynamo.reset()
+        query, key, value = (
+            t.requires_grad_() for t in _make_qkv(device=device, seq_q=512, seed=71)
+        )
+        compiled = torch.compile(
+            lambda q, k, v: flex_attention(
+                q, k, v, kernel_options={"BACKEND": "FLYDSL"}
+            ),
+            fullgraph=True,
+        )
+        with mock.patch.object(flex_flydsl_backward, "MAX_DQ_WORKSPACE_BYTES", 0):
+            output, code = run_and_get_code(compiled, query, key, value)
+            _, backward_code = run_and_get_code(lambda: output.sum().backward())
+        self.assertIn("build_split_bwd_dq", "\n".join(code + backward_code))
+
+    @parametrize(
+        "case",
+        ["score_mod", "causal_block_256", "document", "opted_out", "one_kv_block"],
+    )
+    @torch._inductor.config.patch({"fx_graph_cache": False})
+    def test_gfx950_split_backward_falls_back_to_fused(self, device, case):
+        self._require_runtime()
+        if case == "one_kv_block":
+            query, key, value = _make_qkv(
+                device=device, batch=128, q_heads=8, seq_q=128, qk_dim=64, v_dim=64
+            )
+        else:
+            query, key, value = _make_qkv(device=device, seed=67)
+        block_mask = score_mod = None
+        options = {}
+
+        def causal(b, h, q, kv):
+            return q >= kv
+
+        def two_documents(b, h, q, kv):
+            return (q >= kv) & ((q < 128) | (kv >= 128))
+
+        if case == "score_mod":
+
+            def score_mod(score, b, h, q, kv):
+                return score * 0.5
+
+        elif case in ("causal_block_256", "document"):
+            # Only an explicit opt-in reaches the BlockMask checks.
+            options["FLYDSL_SPLIT_BACKWARD"] = True
+            block_mask = create_block_mask(
+                two_documents if case == "document" else causal,
+                1,
+                1,
+                256,
+                256,
+                device=device,
+                BLOCK_SIZE=128 if case == "document" else 256,
+            )
+        elif case == "opted_out":
+            options["FLYDSL_SPLIT_BACKWARD"] = False
+        torch._dynamo.reset()
+        query.requires_grad_()
+        output, _ = run_and_get_code(
+            torch.compile(
+                lambda q, k, v: flex_attention(
+                    q,
+                    k,
+                    v,
+                    score_mod=score_mod,
+                    block_mask=block_mask,
+                    kernel_options={"BACKEND": "FLYDSL", **options},
+                )
+            ),
+            query,
+            key,
+            value,
+        )
+        _, backward_code = run_and_get_code(lambda: output.sum().backward())
+        backward_code = "\n".join(backward_code)
+        self.assertIn("build_flex_attn_bwd_module", backward_code)
+        self.assertNotIn("build_split_bwd_dq", backward_code)
+
+    @parametrize("split", (False, True))
     @parametrize("qk_dim", (128, 192))
     @torch._inductor.config.patch({"fx_graph_cache": False})
-    def test_long_causal_dq_matches_fp64(self, device, qk_dim):
+    def test_long_causal_dq_matches_fp64(self, device, qk_dim, split):
         self._require_runtime()
         sequence_length = 16384
-        # Multiple KV owners contribute to each private dQ partition.
+        # In the fused backward, multiple KV owners contribute to each private
+        # dQ partition.
         query, key, value = _make_qkv(
             device=device, q_heads=16, seq_q=sequence_length, qk_dim=qk_dim, seed=41
         )
@@ -7028,7 +7313,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
                 k,
                 v,
                 block_mask=block_mask,
-                kernel_options={"BACKEND": "FLYDSL"},
+                kernel_options={"BACKEND": "FLYDSL", "FLYDSL_SPLIT_BACKWARD": split},
             ),
             fullgraph=True,
         )
@@ -7037,7 +7322,10 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
             lambda: torch.autograd.grad(output, query, grad_output)
         )
         self.assertIn("build_flex_attn_fwd_module", "\n".join(forward_code))
-        self.assertIn("build_flex_attn_bwd_module", "\n".join(backward_code))
+        self.assertIn(
+            "build_split_bwd_dq" if split else "build_flex_attn_bwd_module",
+            "\n".join(backward_code),
+        )
         grad_query = gradients[0]
         reference = torch.empty_like(query, dtype=torch.float64)
         scale = qk_dim**-0.5
@@ -7319,8 +7607,9 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
             **reference,
         )
 
+    @parametrize("split", (False, True))
     @torch._inductor.config.patch({"fx_graph_cache": False})
-    def test_lse_aux_backward(self, device):
+    def test_lse_aux_backward(self, device, split):
         self._require_runtime()
         query, key, value = _make_qkv(device=device, seed=44)
         block_mask = create_block_mask(
@@ -7333,7 +7622,13 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
             BLOCK_SIZE=128,
         )
         self._compare_backward(
-            query, key, value, block_mask=block_mask, dq_accum_fp32=True, grad_lse=True
+            query,
+            key,
+            value,
+            block_mask=block_mask,
+            dq_accum_fp32=True,
+            grad_lse=True,
+            split=split,
         )
 
     @parametrize("qk_dim", (128, 192))
@@ -7934,6 +8229,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
             value,
             block_mask=block_mask,
             dq_accum_fp32=True,
+            split=None,
         )
 
     @parametrize(
@@ -9890,15 +10186,17 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
                 self.assertIn("flydsl_fused_", "\n".join(code))
             self.assertEqual(output.float(), reference, atol=2e-2, rtol=2e-2)
 
+    @parametrize("split", (False, None))
     @torch._inductor.config.patch({"fx_graph_cache": False})
-    def test_gfx950_dynamic_backward_keys_strides(self, device):
+    def test_gfx950_dynamic_backward_keys_strides(self, device, split):
         # Backward kernels for contiguous and packed Q/K/V differ only in their
         # strides, which the FlyDSL cache key must still tell apart; and the
-        # no-mask backward runs no kernels besides FlyDSL's.
+        # fused no-mask backward runs no kernels besides FlyDSL's.
         self._require_runtime()
+        options = {"BACKEND": "FLYDSL", "FLYDSL_SPLIT_BACKWARD": split}
 
         def attention(q, k, v):
-            return flex_attention(q, k, v, kernel_options={"BACKEND": "FLYDSL"})
+            return flex_attention(q, k, v, kernel_options=options)
 
         compiled = torch.compile(attention, fullgraph=True, dynamic=True)
         torch._dynamo.reset()
@@ -9914,7 +10212,9 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         for index, inputs in enumerate(([randn(*shape) for _ in range(3)], packed)):
             inputs = [t.detach().requires_grad_() for t in inputs]
             _, code = run_and_get_code(lambda: compiled(*inputs).backward(grad_output))
-            if index == 0:
+            if index == 0 and split is None:
+                self.assertIn("build_split_bwd_dq", code[-1])
+            elif index == 0:
                 # Without a BlockMask, nothing fills the backward's block lists.
                 self.assertIn("build_flex_attn_bwd_module", code[-1])
                 self.assertNotIn("@triton.jit", code[-1])
@@ -10265,9 +10565,16 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
                 *inputs,
             )
             self.assertIn("build_flex_attn_fwd_module", "\n".join(code))
-        _, backward_code = run_and_get_code(lambda: output.sum().backward())
+        # Only the fused backward repeats the forward's rounding of logits
+        # near 1e11, which keeps P <= 1; the split one runs moderate logits.
+        # Single-row queries take the fused backward regardless.
+        extreme = value >= 1024
+        with _fused_backward() if extreme else contextlib.nullcontext():
+            _, backward_code = run_and_get_code(lambda: output.sum().backward())
         self.assertIn(
-            "build_flex_attn_bwd_module",
+            "build_flex_attn_bwd_module"
+            if extreme or seq == 1
+            else "build_split_bwd_dq",
             "\n".join(backward_code),
         )
 
