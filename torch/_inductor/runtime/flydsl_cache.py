@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import os
 import threading
 from pathlib import Path
@@ -63,6 +64,12 @@ def temporary_env(updates: dict[str, str | None]):
                 os.environ[key] = old_value
 
 
+def gpu_arch_name(props: Any) -> str | None:
+    """The arch of ``props``, a device's properties, without target features."""
+    arch = getattr(props, "gcnArchName", None)
+    return str(arch).split(":", 1)[0] if arch else None
+
+
 def _device_gpu_arch(device: Any) -> str | None:
     """The arch to compile for, taken from the device the kernel will run on.
 
@@ -81,8 +88,15 @@ def _device_gpu_arch(device: Any) -> str | None:
         return None
     import torch
 
-    arch = getattr(torch.cuda.get_device_properties(device), "gcnArchName", None)
-    return str(arch).split(":", 1)[0] if arch else None
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    return _gpu_arch_of(index)
+
+
+@functools.cache
+def _gpu_arch_of(index: int) -> str | None:
+    import torch
+
+    return gpu_arch_name(torch.cuda.get_device_properties(index))
 
 
 def run_cached_flydsl(
@@ -92,6 +106,7 @@ def run_cached_flydsl(
     compiler: Callable[..., Any],
     dispatch_args: tuple[Any, ...],
     compile_args_factory: Callable[[], tuple[Any, ...]] | None = None,
+    layout_key: tuple[Any, ...] = (),
 ) -> Any:
     """Cache a layout-dynamic FlyDSL dispatcher by constexpr param.
 
@@ -101,7 +116,8 @@ def run_cached_flydsl(
     descriptors (`from_torch_tensor(...).mark_layout_dynamic()`) are
     constructed and immediately discarded. Callers that can defer the work
     should pass `compile_args_factory` instead, a zero-argument callable
-    invoked only when a compile is actually needed.
+    invoked only when a compile is actually needed. `layout_key` must cover
+    whatever the compiled dispatcher bakes in about the other arguments.
     """
     if compile_args_factory is not None and compile_args:
         raise TypeError("pass compile_args or compile_args_factory, not both")
@@ -109,7 +125,11 @@ def run_cached_flydsl(
     cache_key = (
         os.getpid(),
         getattr(device, "index", None),
+        # The arch compiled for, so compiles that set FLYDSL_GPU_ARCH to the
+        # device's arch do not change other threads' keys.
+        os.environ.get("FLYDSL_GPU_ARCH") or _device_gpu_arch(device),
         constexpr_param.__cache_signature__(),
+        layout_key,
     )
     compiled_cache = getattr(jit_func, "_compiled_cache", None)
     if compiled_cache is not None:
@@ -170,8 +190,12 @@ def run_flydsl_template(
     *,
     compiler: Callable[..., Any],
     tensor_converter: Callable[[Any], Any],
+    runtime_layout: bool = False,
 ) -> Any:
-    """Compile or dispatch a generated FlyDSL template through Inductor's cache."""
+    """Compile or dispatch a generated FlyDSL template through Inductor's cache.
+
+    ``runtime_layout`` says ``tensor_converter`` passes runtime layouts, so one
+    compiled kernel serves several layouts and the cache keys on them."""
     if len(dispatch_args) < 2:
         raise ValueError("FlyDSL template dispatch requires tensors and a stream")
 
@@ -208,7 +232,57 @@ def run_flydsl_template(
         compiler=compiler,
         dispatch_args=dispatch_args,
         compile_args_factory=make_compile_args,
+        layout_key=(
+            tuple(_runtime_layout_key(arg) for arg in tensor_args[1:])
+            if runtime_layout
+            else ()
+        ),
     )
+
+
+def _runtime_layout_key(arg: Any) -> tuple[Any, ...]:
+    """What a kernel compiled for runtime layouts fixes about a tensor argument.
+
+    A runtime-layout argument can have more than one unit-stride dimension
+    (for example, a trailing size-one dimension).  Keep all of their
+    positions in the key so a different leading-dimension choice cannot
+    reuse a stale dispatcher.
+    """
+    if not callable(getattr(arg, "stride", None)):
+        return (type(arg),)
+    tensor = arg
+    stride = tuple(tensor.stride())
+    if 1 in stride:
+        return (
+            tensor.dtype,
+            len(stride),
+            tuple(index for index, value in enumerate(stride) if value == 1),
+        )
+    return (tensor.dtype, tuple(tensor.shape), stride)
+
+
+def fill_flydsl_capture_table(
+    launchers: Sequence[LazyFlyDSLLauncher],
+    slots: int,
+    table: Any,
+    captures: Sequence[Any],
+    stream: Any,
+    *,
+    compiler: Callable[..., Any],
+    tensor_converter: Callable[[Any], Any],
+    runtime_layout: bool = False,
+) -> None:
+    """Write capture base addresses to ``table``; launcher ``i`` takes
+    ``(table, *captures[i * slots:][:slots], stream)`` padded with ``table``."""
+    for first, launcher in zip(range(0, len(captures), slots), launchers, strict=True):
+        chunk = tuple(captures[first : first + slots])
+        run_flydsl_template(
+            launcher.get(table.device),
+            (table, *chunk, *(table,) * (slots - len(chunk)), stream),
+            compiler=compiler,
+            tensor_converter=tensor_converter,
+            runtime_layout=runtime_layout,
+        )
 
 
 def precompile_flydsl_template(
@@ -252,6 +326,15 @@ def flydsl_tensor_arg(tensor: Any) -> Any:
     import flydsl.compiler as flyc
 
     return flyc.from_torch_tensor(tensor).mark_layout_dynamic()
+
+
+def flydsl_runtime_layout_arg(tensor: Any) -> Any:
+    """Pass ``tensor`` with a runtime layout, so that one compiled kernel takes
+    every size; a tensor without a unit stride keeps its static layout."""
+    import flydsl.compiler as flyc
+
+    arg = flyc.from_torch_tensor(tensor)
+    return arg.mark_layout_dynamic() if 1 in tensor.stride() else arg
 
 
 def precompile_flydsl(

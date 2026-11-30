@@ -241,19 +241,22 @@ def _hierarchical_indexer_cute(
 
 
 @contextmanager
-def patch_fixed_layout_indexer_for_cutedsl():
+def patch_fixed_layout_indexer_for_cutedsl(*, ignore_offset: bool = False):
     """
     Temporarily swap FixedLayout.make_indexer so CuteDSL sees hierarchical indexing.
 
     Note [CuteDSL indexer patch]:
     Flex flash attention only supports a limited set of IR ops (pointwise, reads, no stores),
     so temporarily changing the indexing behavior is safe for the kernels we emit today.
+    FlyDSL flex mods are likewise pointwise reads; their captures reach the kernel
+    as views that already apply their storage offset, hence ``ignore_offset``.
     TODO(dynamic shapes): Reconfirm once flex flash attention supports dynamic shapes.
     """
     original_make_indexer = FixedLayout.make_indexer
 
     def cutedsl_make_indexer(self):
-        return _hierarchical_indexer_cute(self.size, self.stride, self.offset)
+        offset = Integer(0) if ignore_offset else self.offset
+        return _hierarchical_indexer_cute(self.size, self.stride, offset)
 
     FixedLayout.make_indexer = cutedsl_make_indexer  # type: ignore[assignment]
     try:
@@ -308,6 +311,8 @@ def is_trivial_score_graph(graph_module: GraphModule) -> bool:
     output = [n for n in nodes if n.op == "output"]
     if len(output) != 1:
         raise AssertionError("Got graph w/ multiple outputs")
+    if not placeholders:
+        raise AssertionError("Got score graph without a score placeholder")
     output_val = output[0].args[0]
     # The identity graph just sends the score straight through
     return output_val == placeholders[0]
