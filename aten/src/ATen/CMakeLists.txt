@@ -775,7 +775,7 @@ endif(UNIX)
 
 add_compile_definitions(USE_EXTERNAL_MZCRC)
 
-if(NOT MSVC)
+if(NOT WIN32)
   list(APPEND ATen_CPU_DEPENDENCY_LIBS m)
 endif()
 

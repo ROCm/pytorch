@@ -1159,8 +1159,24 @@ include(cmake/public/utils.cmake)
 if(USE_COLORIZE_OUTPUT)
   set(CMAKE_COLOR_DIAGNOSTICS ON)
 endif()
+if(WIN32)
+  # Define export functions for AOTI.
+  add_compile_definitions(EXPORT_AOTI_FUNCTIONS)
+
+  # skip unwanted includes from windows.h
+  add_compile_definitions(WIN32_LEAN_AND_MEAN)
+  # Windows SDK broke compatibility since version 25131, but introduced this
+  # define for backward compatibility.
+  add_compile_definitions(_UCRT_LEGACY_INFINITY)
+  # disable min/max macros
+  add_compile_definitions(NOMINMAX)
+endif()
+
 if(NOT MSVC)
-  string(APPEND CMAKE_CXX_FLAGS " -O2 -fPIC")
+  string(APPEND CMAKE_CXX_FLAGS " -O2")
+  if(NOT WIN32)
+    string(APPEND CMAKE_CXX_FLAGS " -fPIC")
+  endif()
 
   # This prevents use of `c10::optional`, `c10::nullopt` etc within the codebase
   string(APPEND CMAKE_CXX_FLAGS " -DC10_NODEPRECATED")
@@ -1275,16 +1291,6 @@ if(NOT MSVC)
     append_cxx_flag_if_supported("-fclang-abi-compat=17" CMAKE_CXX_FLAGS)
   endif()
 else()
-  # Define export functions for AOTI.
-  add_compile_definitions(EXPORT_AOTI_FUNCTIONS)
-
-  # skip unwanted includes from windows.h
-  add_compile_definitions(WIN32_LEAN_AND_MEAN)
-  # Windows SDK broke compatibility since version 25131, but introduced this
-  # define for backward compatibility.
-  add_compile_definitions(_UCRT_LEGACY_INFINITY)
-  # disable min/max macros
-  add_compile_definitions(NOMINMAX)
   # Turn off these warnings on Windows. destructor was implicitly defined as
   # delete
   append_cxx_flag_if_supported("/wd4624" CMAKE_CXX_FLAGS)

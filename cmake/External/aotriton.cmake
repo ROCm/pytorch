@@ -3,6 +3,7 @@ if(NOT __AOTRITON_INCLUDED)
 
   set(__AOTRITON_EXTERN_PREFIX "${CMAKE_CURRENT_BINARY_DIR}/aotriton")
   set(__AOTRITON_WIN32_PATCH_DIR "${CMAKE_CURRENT_LIST_DIR}/aotriton-win32")
+  set(__XZ_WIN32_PATCH_DIR "${CMAKE_CURRENT_LIST_DIR}/xz-win32")
   set(__AOTRITON_INSTALL_DIR "${PROJECT_SOURCE_DIR}/torch")
   add_library(__caffe2_aotriton INTERFACE)
 
@@ -124,16 +125,20 @@ if(NOT __AOTRITON_INCLUDED)
     # Build xz/liblzma
     set(__XZ_PREFIX "${CMAKE_CURRENT_BINARY_DIR}/xz")
     set(__XZ_INSTALL_DIR "${CMAKE_CURRENT_BINARY_DIR}/xz-install")
+    find_package(Git REQUIRED)
 
     ExternalProject_Add(${xz_external}
       GIT_REPOSITORY https://github.com/tukaani-project/xz.git
       GIT_TAG v5.8.1
       PREFIX ${__XZ_PREFIX}
       INSTALL_DIR ${__XZ_INSTALL_DIR}
+      PATCH_COMMAND ${GIT_EXECUTABLE} checkout -- CMakeLists.txt
+      COMMAND ${GIT_EXECUTABLE} apply "${__XZ_WIN32_PATCH_DIR}/0001-cmake-limit-def-generation-to-mingw.patch"
       CMAKE_ARGS
         -DCMAKE_INSTALL_PREFIX=${__XZ_INSTALL_DIR}
         -DCMAKE_BUILD_TYPE=Release
         -DBUILD_SHARED_LIBS=ON
+        -DBUILD_TESTING=OFF
         -DENABLE_NLS=OFF
         -DXZ_TOOL_LZMAINFO=OFF
         -DXZ_TOOL_XZ=OFF

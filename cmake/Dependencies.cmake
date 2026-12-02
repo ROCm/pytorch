@@ -359,8 +359,8 @@ if(USE_PYTORCH_QNNPACK OR USE_XNNPACK)
     caffe2_update_option(USE_PYTORCH_QNNPACK OFF)
     caffe2_update_option(USE_XNNPACK OFF)
   else()
-    # Disable unsupported NNPack combinations with MSVC
-    if(MSVC)
+    # Disable unsupported NNPack combinations on Windows
+    if(WIN32)
       caffe2_update_option(USE_PYTORCH_QNNPACK OFF)
     endif()
 

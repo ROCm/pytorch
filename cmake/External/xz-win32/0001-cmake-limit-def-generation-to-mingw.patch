@@ -1,0 +1,9 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1446,4 +1446,4 @@ if(WIN32 OR CYGWIN)
+-        if(NOT MSVC AND NOT CYGWIN)
++        if(MINGW)
+             # Create a DEF file. The Autotools-based build creates a DEF file
+             # under Cygwin & MSYS2 too but it almost certainly is a useless
+             # file in that context, so the CMake build omits it.
