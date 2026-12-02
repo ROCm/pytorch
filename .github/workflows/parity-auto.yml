@@ -132,14 +132,16 @@ jobs:
             # Upstream workflow file names for the non-trunk arches (mi350 rides
             # trunk). Their scheduled runs land on
             # their own SHAs, so fetch_scheduled_commits mines those SHAs as
-            # extra candidates on top of the trunk pushes.
+            # extra candidates on top of the trunk pushes. Fallbacks of non-trunk
+            # configs are listed too, so a new caller with no completed runs yet
+            # (e.g. scheduled-rocm-mi300) doesn't fail the scan.
             SCHEDULED_WORKFLOWS=$(echo "$config_json" | jq -r '
               [ .rocm | to_entries[]
                 | .key as $arch
-                | [ .value.default[0]?, .value.distributed[0]?,
-                    .value.distributed_4gpu[0]?, .value.inductor[0]? ]
-                | map(select(.workflow? != null and .workflow != "trunk"))
-                | map(.workflow)
+                | [ .value.default, .value.distributed,
+                    .value.distributed_4gpu, .value.inductor ]
+                | map(select(. != null and length > 0 and .[0].workflow != "trunk") | .[].workflow)
+                | map(select(. != "trunk"))
                 | unique[]
                 | "\($arch) \(.)" ] | .[]')
           }
