@@ -114,10 +114,14 @@ jobs:
                 "rocm[libraries,devel]==${ROCM_VERSION}.*" \
                 "${ROCM_DEVICE_REQUIREMENTS[@]}"
 
-          # Install PyTorch packages from download.pytorch.org.
+          # Install torch with dependencies, then install vision/audio without invoking the resolver
+          # over independently-published nightly builds.
           RUN python -m pip install --no-cache-dir \
                 --index-url "${TORCH_PACKAGE_INDEX_URL}" \
-                torch torchvision torchaudio
+                torch \
+              && python -m pip install --no-cache-dir --no-deps \
+                --index-url "${TORCH_PACKAGE_INDEX_URL}" \
+                torchvision torchaudio
 
           RUN ROCM_HOME="$(rocm-sdk path --root)" \
               && ROCM_BIN="$(rocm-sdk path --bin)" \
@@ -185,7 +189,11 @@ jobs:
             cd /tmp
             python3 - <<PY
           import torch
+          import torchaudio
+          import torchvision
           print("torch", torch.__version__)
+          print("torchvision", torchvision.__version__)
+          print("torchaudio", torchaudio.__version__)
           print("hip", torch.version.hip)
           print("rocm", torch.version.rocm)
           PY
