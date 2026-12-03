@@ -35,7 +35,7 @@ env:
   TORCH_PACKAGE_INDEX_URL: https://download.pytorch.org/whl/nightly/rocm${{ inputs.rocm_version || '10.0' }}/
   ROCM_PACKAGE_INDEX_URL: https://stable.repo.amd.com/rocm/whl-next/
   PUSH_TAG: ${{ inputs.push_tag || 'latest' }}
-  BASE_IMAGE: ubuntu:24.04
+  BASE_IMAGE: public.ecr.aws/ubuntu/ubuntu:24.04
 
 jobs:
   publish:
@@ -56,7 +56,7 @@ jobs:
       - name: Generate Dockerfiles
         run: |
           cat > Dockerfile.base <<'EOF_BASE'
-          ARG BASE_IMAGE=ubuntu:24.04
+          ARG BASE_IMAGE=public.ecr.aws/ubuntu/ubuntu:24.04
           FROM ${BASE_IMAGE}
 
           ARG ROCM_PACKAGE_INDEX_URL
