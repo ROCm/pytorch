@@ -116,7 +116,7 @@ jobs:
           RUN source /etc/rocm_env.sh \
               && python -m pip install --no-cache-dir \
                 --index-url "${TORCH_PACKAGE_INDEX_URL}" \
-                torch \
+                torch numpy pillow \
               && python -m pip install --no-cache-dir --no-deps \
                 --index-url "${TORCH_PACKAGE_INDEX_URL}" \
                 torchvision torchaudio
