@@ -412,6 +412,27 @@ class CrossSourceComparisonTest(unittest.TestCase):
         )
         self.assertEqual(config["shard_counts"]["distributed_4gpu"], 2)
 
+    def test_mi300_mi200_read_scheduled_caller_then_old_workflow(self):
+        for arch in ("mi300", "mi200"):
+            config = dtl.PARITY_CONFIG["rocm"][arch]
+            for test_config in ("default", "distributed", "inductor"):
+                primary, fallback = config[test_config]
+                self.assertEqual(primary["workflow"], f"scheduled-rocm-{arch}")
+                self.assertEqual(
+                    primary["job_prefix"],
+                    f"{test_config} / {fallback['job_prefix']}",
+                )
+
+    def test_caller_job_names_yield_caller_prefixed_family(self):
+        names = [
+            "default / linux-noble-rocm-py3.11-mi300 / test (default, 1, 8, linux.rocm.gpu.mi300.1)",
+            "inductor / linux-noble-rocm-py3.11-mi300 / test (inductor, 1, 4, linux.rocm.gpu.mi300.1)",
+        ]
+        self.assertEqual(
+            dtl._candidate_job_prefixes(names, "default"),
+            {"default / linux-noble-rocm-py3.11-mi300": 1},
+        )
+
     def test_four_gpu_log_is_classified_as_distributed(self):
         self.assertEqual(
             classify_log_file("rocm_dist4gpu2.txt"),

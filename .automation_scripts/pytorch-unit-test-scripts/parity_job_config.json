@@ -38,16 +38,34 @@
       "checkrun_regex": "rocm.*mi350.*/ test [(](default|distributed|distributed_4gpu|inductor),"
     },
     "mi300": {
-      "default": [{ "workflow": "rocm-mi300", "job_prefix": "linux-noble-rocm-py3.12-mi300" }],
-      "distributed": [{ "workflow": "periodic-rocm-mi300", "job_prefix": "linux-noble-rocm-py3.12-mi300" }],
-      "inductor": [{ "workflow": "inductor-rocm-mi300", "job_prefix": "linux-noble-rocm-py3.12-mi300" }],
+      "default": [
+        { "workflow": "scheduled-rocm-mi300", "job_prefix": "default / linux-noble-rocm-py3.12-mi300" },
+        { "workflow": "rocm-mi300", "job_prefix": "linux-noble-rocm-py3.12-mi300" }
+      ],
+      "distributed": [
+        { "workflow": "scheduled-rocm-mi300", "job_prefix": "distributed / linux-noble-rocm-py3.12-mi300" },
+        { "workflow": "periodic-rocm-mi300", "job_prefix": "linux-noble-rocm-py3.12-mi300" }
+      ],
+      "inductor": [
+        { "workflow": "scheduled-rocm-mi300", "job_prefix": "inductor / linux-noble-rocm-py3.12-mi300" },
+        { "workflow": "inductor-rocm-mi300", "job_prefix": "linux-noble-rocm-py3.12-mi300" }
+      ],
       "shard_counts": { "default": 8, "distributed": 3, "inductor": 2 },
       "checkrun_regex": "rocm.*mi300.*/ test [(](default|distributed|inductor),"
     },
     "mi200": {
-      "default": [{ "workflow": "rocm-mi200", "job_prefix": "linux-jammy-rocm-py3.10-mi200" }],
-      "distributed": [{ "workflow": "periodic-rocm-mi200", "job_prefix": "linux-jammy-rocm-py3.10-mi200" }],
-      "inductor": [{ "workflow": "inductor-rocm-mi200", "job_prefix": "linux-jammy-rocm-py3.10-mi200" }],
+      "default": [
+        { "workflow": "scheduled-rocm-mi200", "job_prefix": "default / linux-jammy-rocm-py3.10-mi200" },
+        { "workflow": "rocm-mi200", "job_prefix": "linux-jammy-rocm-py3.10-mi200" }
+      ],
+      "distributed": [
+        { "workflow": "scheduled-rocm-mi200", "job_prefix": "distributed / linux-jammy-rocm-py3.10-mi200" },
+        { "workflow": "periodic-rocm-mi200", "job_prefix": "linux-jammy-rocm-py3.10-mi200" }
+      ],
+      "inductor": [
+        { "workflow": "scheduled-rocm-mi200", "job_prefix": "inductor / linux-jammy-rocm-py3.10-mi200" },
+        { "workflow": "inductor-rocm-mi200", "job_prefix": "linux-jammy-rocm-py3.10-mi200" }
+      ],
       "shard_counts": { "default": 10, "distributed": 3, "inductor": 4 },
       "checkrun_regex": "rocm.*(mi200|mi210).*/ test [(](default|distributed|inductor),"
     },
