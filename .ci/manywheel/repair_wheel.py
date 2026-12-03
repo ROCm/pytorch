@@ -108,6 +108,8 @@ def rocm_rpaths() -> str:
     <site-packages>/_rocm_sdk_core (a sibling of torch/), so point at it
     $ORIGIN-relatively, mirroring cuda_rpaths(). No ROCm libs are bundled into
     the wheel in this layout.
+
+    Keep in sync with the pip ROCm SDK RUNPATH block in cmake/Dependencies.cmake.
     """
     return (
         "$ORIGIN/../../_rocm_sdk_core/lib"
