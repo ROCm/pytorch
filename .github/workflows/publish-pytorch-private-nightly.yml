@@ -146,6 +146,12 @@ jobs:
               && git rev-parse HEAD > .pytorch-source-sha \
               && rm -rf .git
 
+          RUN source /etc/rocm_env.sh \
+              && cd /tmp \
+              && python3 -c 'import torch, torchaudio, torchvision; print("torch", torch.__version__); print("torchvision", torchvision.__version__); print("torchaudio", torchaudio.__version__); print("hip", torch.version.hip); print("rocm", torch.version.rocm)' \
+              && test "$(cat "${PYTORCH_SRC_DIR}/.pytorch-source-sha")" = "${PYTORCH_SHA}" \
+              && test ! -d "${PYTORCH_SRC_DIR}/.git"
+
           WORKDIR ${PYTORCH_SRC_DIR}
           EOF
 
@@ -156,11 +162,23 @@ jobs:
           echo "primary=${PUSH_TAG}" >> "$GITHUB_OUTPUT"
           echo "dated=${date}-${{ steps.resolve.outputs.short_sha }}" >> "$GITHUB_OUTPUT"
 
-      - name: Build Docker image
+      - name: Log in to Docker Hub
+        if: github.event_name == 'schedule'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_TOKEN }}
+
+      - name: Build and optionally push Docker image
         run: |
           primary="${REGISTRY}/${IMAGE_NAME}:${{ steps.tags.outputs.primary }}"
           dated="${REGISTRY}/${IMAGE_NAME}:${{ steps.tags.outputs.dated }}"
-          docker build --progress=plain \
+          output_args=()
+          if [[ "${{ github.event_name }}" == "schedule" ]]; then
+            output_args=(--push)
+          fi
+
+          docker buildx build --progress=plain \
             --build-arg "BASE_IMAGE=${BASE_IMAGE}" \
             --build-arg "TORCH_PACKAGE_INDEX_URL=${TORCH_PACKAGE_INDEX_URL}" \
             --build-arg "ROCM_PACKAGE_INDEX_URL=${ROCM_PACKAGE_INDEX_URL}" \
@@ -178,41 +196,8 @@ jobs:
             --label "rocm.device_packages=${ROCM_DEVICE_PACKAGES}" \
             --tag "${primary}" \
             --tag "${dated}" \
+            "${output_args[@]}" \
             .
-
-      - name: Validate image
-        run: |
-          primary="${REGISTRY}/${IMAGE_NAME}:${{ steps.tags.outputs.primary }}"
-          docker run --rm "${primary}" bash -lc '
-            set -e
-            source /etc/rocm_env.sh
-            cd /tmp
-            python3 - <<PY
-          import torch
-          import torchaudio
-          import torchvision
-          print("torch", torch.__version__)
-          print("torchvision", torchvision.__version__)
-          print("torchaudio", torchaudio.__version__)
-          print("hip", torch.version.hip)
-          print("rocm", torch.version.rocm)
-          PY
-            test "$(cat "${PYTORCH_SRC_DIR}/.pytorch-source-sha")" = "${{ steps.resolve.outputs.sha }}"
-            test ! -d "${PYTORCH_SRC_DIR}/.git"
-          '
-
-      - name: Log in to Docker Hub
-        if: github.event_name == 'schedule'
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_TOKEN }}
-
-      - name: Push Docker image
-        if: github.event_name == 'schedule'
-        run: |
-          docker push "${REGISTRY}/${IMAGE_NAME}:${{ steps.tags.outputs.primary }}"
-          docker push "${REGISTRY}/${IMAGE_NAME}:${{ steps.tags.outputs.dated }}"
 
       - name: Summary
         if: always()
