@@ -322,98 +322,8 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
             )
 
 
+
 _CALLABLE_PROFILE_EVENT_NAME = "_CALLABLE"
-
-
-def _annotation_sample_us(times):
-    """Drop a ROCTracer span that covers host idle, then return the mean in us.
-
-    On this ROCm build the first ``_CALLABLE`` device annotation can last
-    hundreds of milliseconds while the real kernels are microseconds. The
-    upstream mean of every annotation is then dominated by that one span.
-    Samples larger than 50x the median are left out. Returns None when no
-    positive sample remains.
-    """
-    positive = [t for t in times if t > 0]
-    if not positive:
-        return None
-    if len(positive) >= 2:
-        ordered = sorted(positive)
-        median = ordered[len(ordered) // 2]
-        if median > 0:
-            kept = [t for t in positive if t <= median * 50.0]
-            if kept:
-                positive = kept
-    return sum(positive) / len(positive)
-
-
-def _get_callable_device_kernel_time_us(kineto_events, profiler_events, rep):
-    """Sum device kernels correlated with ``_CALLABLE``, in microseconds.
-
-    Ported from the newer TorchProfilerBenchmarker fallback. This Kineto
-    build has no ``activity_type()``; ``is_user_annotation()`` identifies the
-    ``_CALLABLE`` span that must not be added as if it were a kernel.
-    """
-    from torch.autograd import DeviceType
-
-    benchmark_event_ids = set()
-
-    def collect_cpu_event_ids(event):
-        if event.device_type != DeviceType.CPU:
-            return
-        benchmark_event_ids.add(event.id)
-        for child in event.cpu_children:
-            collect_cpu_event_ids(child)
-
-    benchmark_events = [
-        event
-        for event in profiler_events
-        if event.name == _CALLABLE_PROFILE_EVENT_NAME
-        and event.device_type == DeviceType.CPU
-    ]
-    if len(benchmark_events) != rep:
-        raise RuntimeError(
-            "Expected %d %s profiling events. Found %d events."
-            % (rep, _CALLABLE_PROFILE_EVENT_NAME, len(benchmark_events))
-        )
-
-    for event in benchmark_events:
-        collect_cpu_event_ids(event)
-
-    callable_kineto_windows = []
-    for ev in kineto_events:
-        if (
-            ev.name() == _CALLABLE_PROFILE_EVENT_NAME
-            and ev.device_type() == DeviceType.CPU
-        ):
-            callable_kineto_windows.append((ev.start_ns(), ev.end_ns()))
-
-    if callable_kineto_windows:
-        for ev in kineto_events:
-            if ev.device_type() != DeviceType.CPU:
-                continue
-            ev_start = ev.start_ns()
-            ev_end = ev.end_ns()
-            for win_start, win_end in callable_kineto_windows:
-                if ev_start >= win_start and ev_end <= win_end:
-                    benchmark_event_ids.add(ev.correlation_id())
-                    break
-
-    device_time_us = 0.0
-    for event in kineto_events:
-        if event.device_type() != DeviceType.CUDA:
-            continue
-        if getattr(event, "is_user_annotation", lambda: False)():
-            continue
-        linked_correlation_id = event.linked_correlation_id()
-        correlation_id = event.correlation_id()
-        if event.name() == "Context Sync":
-            continue
-        if linked_correlation_id in benchmark_event_ids or (
-            linked_correlation_id == 0 and correlation_id in benchmark_event_ids
-        ):
-            device_time_us += (event.end_ns() - event.start_ns()) / 1000.0
-    return device_time_us
 
 
 def _tpb_context(fn):
@@ -450,6 +360,7 @@ def _tpb_context(fn):
 def _robust_center_us(samples):
     """Median after dropping the startup sample and points beyond 3 MAD.
 
+    MAD is the median absolute deviation: the median of ``|x - median|``.
     The first sample is the only one that is systematically high, and only
     on short kernels. The second sample already sits on the later median.
     The 8% floor stays wider than 3 * 1.4826 * MAD for kernels at or above
@@ -466,9 +377,13 @@ def _robust_center_us(samples):
     med = statistics.median(xs)
     devs = sorted(abs(x - med) for x in xs)
     mad = devs[len(devs) // 2]
+    # 1.4826 = 1 / Phi^{-1}(0.75), so 1.4826 * MAD is about one standard
+    # deviation for a normal sample. 3x is the spike gate. The 8% floor
+    # is wider than that gate once a kernel is longer than about 0.01 ms.
     robust_sigma = 1.4826 * mad
     limit = max(3.0 * robust_sigma, 0.08 * med) if med > 0 else 0.0
     kept = [x for x in xs if abs(x - med) <= limit]
+    # A gate that keeps under 70% has selected a fast mode, not the center.
     if not kept or len(kept) < 0.7 * len(xs):
         return med, dropped, True
     dropped += len(xs) - len(kept)
@@ -551,10 +466,10 @@ def _per_iteration_device_kernel_us(kineto_events, profiler_events, kernel_name)
 
     samples = []
     for items in buckets:
+        # One launch: the longest kernel. Summing clones and memsets
+        # recreates the annotation; rocprof AverageNs is one launch.
         named = [dt for name, dt in items if kernel_name and kernel_name in name]
         chosen = named if named else [dt for _name, dt in items]
-        # rocprof AverageNs is one launch, not the sum of clones and memsets
-        # that share the host callable.
         samples.append(max(chosen) if chosen else 0.0)
     return samples
 
@@ -573,15 +488,16 @@ def _tpb_record(record):
 
 
 class TorchProfilerBenchmarker(InductorBenchmarker):  # noqa: docstring_linter
-    """Benchmarker that uses torch.profiler for GPU kernel benchmarking.
+    """Score one GPU kernel launch per iteration.
 
-    Synced from the newer pytorch TorchProfilerBenchmarker. Device-agnostic
-    helpers in that file (get_interface_for_device, activity_type,
-    gpu_benchmark_lock) are not in this install. Timing stays on the CUDA
-    profiler activity, which is how ROCm Kineto reports HIP kernels here.
-    A single ROCTracer annotation that dwarfs the median is dropped before
-    the mean; if no annotation remains, device kernels correlated with
-    _CALLABLE are summed instead.
+    ``CachingAutotuner.bench`` passes ``rep=40``. The return value is the
+    robust center of that launch, in milliseconds. The ``_CALLABLE`` device
+    annotation covers clones, zero-fills, and queue time, so it is recorded
+    for comparison and used only when no device kernel is found.
+
+    On this ROCm build, Kineto reports HIP kernels as ``DeviceType.CUDA``.
+    Newer helpers (``get_interface_for_device``, ``ProfilerActivity.HIP``,
+    ``gpu_benchmark_lock``) are not in this install.
     """
 
     @time_and_count
@@ -595,25 +511,28 @@ class TorchProfilerBenchmarker(InductorBenchmarker):  # noqa: docstring_linter
         max_benchmark_duration: int = 25,
         return_mode: str = "mean",
         grad_to_none: Optional[list[torch.Tensor]] = None,
-        device_type: Optional[str] = None,
         **kwargs: Any,
     ) -> float:
         """Benchmark a GPU callable using torch.profiler.
 
-        Times the ``_CALLABLE`` device annotation. ``device_type`` is accepted
-        for call compatibility and ignored; this build's profiler activity is CUDA.
+        Arguments:
+        - _callable: The callable to benchmark.
+        - warmup: Accepted for call compatibility. The scored loop does not
+        use this count.
+        - rep: Maximum number of timed iterations. ``bench`` passes 40.
+        Clamped by ``max_benchmark_duration``.
+        - estimation_iters: Iterations used only to size ``rep``.
+        - memory_warmup_iters: Accepted for call compatibility. The scored
+        path uses three unscored launches after one L2 flush.
+        - max_benchmark_duration: Budget for the timed loop, in milliseconds.
+        - return_mode: ``min``, ``mean``, and ``max`` all return the robust
+        center. The mode does not change the statistic.
+        - grad_to_none: Tensors whose ``.grad`` is cleared before each launch.
+
+        Returns:
+        - Robust center of one GPU kernel launch, in milliseconds.
         """
-        del device_type
-        # bench() passes rep=40. TORCHINDUCTOR_PROFILER_BENCH_REP replaces that
-        # count. The 25 ms budget would otherwise clamp a 0.4 ms kernel near
-        # 62 iterations, so a larger rep also lifts max_benchmark_duration.
-        caller_rep = int(rep)
         warmup_param = int(warmup)
-        rep_env = os.environ.get("TORCHINDUCTOR_PROFILER_BENCH_REP")
-        if rep_env:
-            rep = max(1, int(rep_env))
-        if rep > 40:
-            max_benchmark_duration = max(int(max_benchmark_duration), int(rep * 0.5))
         kernel_name, config_desc = _tpb_context(_callable)
         torch.cuda.synchronize()
 
@@ -634,6 +553,8 @@ class TorchProfilerBenchmarker(InductorBenchmarker):  # noqa: docstring_linter
         buffer = torch.empty(buffer_size_bytes // 4, dtype=torch.int, device="cuda")
         buffer.zero_()
 
+        # The estimate only sizes rep. Its events are not the score, and it
+        # still flushes L2 before each sample.
         event_pairs = self.get_event_pairs(estimation_iters)
         for start_event, end_event in event_pairs:
             if grad_to_none is not None:
@@ -650,11 +571,10 @@ class TorchProfilerBenchmarker(InductorBenchmarker):  # noqa: docstring_linter
         estimated_ms = min(estimate_ms_each) if estimate_ms_each else 0.0
         requested_rep = int(rep)
         if estimated_ms > 0:
-            rep = max(min(rep, int(max_benchmark_duration / estimated_ms)), 1)
+            rep = max(min(requested_rep, int(max_benchmark_duration / estimated_ms)), 1)
 
-        # Flush L2 once, then warm the kernel's own working set. Live rocprof
-        # sees this kernel with cache left by the previous op, not after a
-        # 256 MB wipe on every launch. The scored loop does not flush.
+        # One L2 flush, then three unscored launches. A live forward does not
+        # wipe 256 MB before every kernel. The timed loop below does not flush.
         buffer.zero_()
         torch.cuda.synchronize()
         for _ in range(3):
@@ -664,6 +584,7 @@ class TorchProfilerBenchmarker(InductorBenchmarker):  # noqa: docstring_linter
             _callable()
         torch.cuda.synchronize()
 
+        # Timed loop. No L2 flush here: every tile would otherwise be measured cold.
         with torch.profiler.profile(
             activities=[
                 torch.profiler.ProfilerActivity.CPU,
@@ -692,6 +613,8 @@ class TorchProfilerBenchmarker(InductorBenchmarker):  # noqa: docstring_linter
                     (kineto_event.end_ns() - kineto_event.start_ns()) / 1000.0
                 )
 
+        # Score one launch, not the _CALLABLE annotation. The annotation is
+        # the fallback when this trace has no device kernel.
         kernel_us_each = _per_iteration_device_kernel_us(
             prof.profiler.kineto_results.events(),
             prof.events(),
@@ -737,7 +660,6 @@ class TorchProfilerBenchmarker(InductorBenchmarker):  # noqa: docstring_linter
                 "l2_flush_each_bench_iter": False,
                 "estimate_n": len(estimate_ms_each),
                 "estimate_ms": [round(v, 4) for v in estimate_ms_each],
-                "caller_rep": caller_rep,
                 "requested_rep": requested_rep,
                 "max_benchmark_duration_ms": int(max_benchmark_duration),
                 "rep": int(rep),
