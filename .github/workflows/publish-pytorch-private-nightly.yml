@@ -13,21 +13,6 @@ on:
         description: "ROCm version used for PyTorch nightly wheels and ROCm devel packages"
         type: string
         default: "10.0"
-      rocm_device_packages:
-        description: "Space-separated rocm-sdk-device-* packages to install"
-        type: string
-        default: >-
-          rocm-sdk-device-gfx908
-          rocm-sdk-device-gfx90a
-          rocm-sdk-device-gfx942
-          rocm-sdk-device-gfx950
-          rocm-sdk-device-gfx1030
-          rocm-sdk-device-gfx1100
-          rocm-sdk-device-gfx1101
-          rocm-sdk-device-gfx1102
-          rocm-sdk-device-gfx1200
-          rocm-sdk-device-gfx1201
-          rocm-sdk-device-gfx1250
       push_tag:
         description: "Primary Docker Hub tag"
         type: string
@@ -42,9 +27,6 @@ env:
   PYTORCH_REPO: pytorch/pytorch
   PYTORCH_BRANCH: ${{ inputs.pytorch_branch || 'nightly' }}
   ROCM_VERSION: ${{ inputs.rocm_version || '10.0' }}
-  ROCM_DEVICE_PACKAGES: >-
-    ${{ inputs.rocm_device_packages ||
-    'rocm-sdk-device-gfx908 rocm-sdk-device-gfx90a rocm-sdk-device-gfx942 rocm-sdk-device-gfx950 rocm-sdk-device-gfx1030 rocm-sdk-device-gfx1100 rocm-sdk-device-gfx1101 rocm-sdk-device-gfx1102 rocm-sdk-device-gfx1200 rocm-sdk-device-gfx1201 rocm-sdk-device-gfx1250' }}
   TORCH_PACKAGE_INDEX_URL: https://download.pytorch.org/whl/nightly/rocm${{ inputs.rocm_version || '10.0' }}/
   ROCM_PACKAGE_INDEX_URL: https://stable.repo.amd.com/rocm/whl-next/
   PUSH_TAG: ${{ inputs.push_tag || 'latest' }}
@@ -75,7 +57,6 @@ jobs:
           ARG TORCH_PACKAGE_INDEX_URL
           ARG ROCM_PACKAGE_INDEX_URL
           ARG ROCM_VERSION
-          ARG ROCM_DEVICE_PACKAGES
           ARG PYTORCH_REPO
           ARG PYTORCH_BRANCH
           ARG PYTORCH_SHA
@@ -102,17 +83,11 @@ jobs:
                 python3-venv \
               && rm -rf /var/lib/apt/lists/*
 
-          # Install ROCm packages from repo.amd.com; devel is not on download.pytorch.org.
-          # Keep the default device package set focused on deployed ROCm CI targets.
+          # Install all ROCm packages from repo.amd.com; devel is not on download.pytorch.org.
           RUN python3 -m venv "${VIRTUAL_ENV}" \
-              && ROCM_DEVICE_REQUIREMENTS=() \
-              && for package in ${ROCM_DEVICE_PACKAGES}; do \
-                ROCM_DEVICE_REQUIREMENTS+=("${package}==${ROCM_VERSION}.*"); \
-              done \
               && python -m pip install --no-cache-dir \
                 --index-url "${ROCM_PACKAGE_INDEX_URL}" \
-                "rocm[libraries,devel]==${ROCM_VERSION}.*" \
-                "${ROCM_DEVICE_REQUIREMENTS[@]}"
+                "rocm[libraries,devel,device-all]==${ROCM_VERSION}.*"
 
           # Install torch with dependencies, then install vision/audio without invoking the resolver
           # over independently-published nightly builds.
@@ -183,7 +158,6 @@ jobs:
             --build-arg "TORCH_PACKAGE_INDEX_URL=${TORCH_PACKAGE_INDEX_URL}" \
             --build-arg "ROCM_PACKAGE_INDEX_URL=${ROCM_PACKAGE_INDEX_URL}" \
             --build-arg "ROCM_VERSION=${ROCM_VERSION}" \
-            --build-arg "ROCM_DEVICE_PACKAGES=${ROCM_DEVICE_PACKAGES}" \
             --build-arg "PYTORCH_REPO=${PYTORCH_REPO}" \
             --build-arg "PYTORCH_BRANCH=${PYTORCH_BRANCH}" \
             --build-arg "PYTORCH_SHA=${{ steps.resolve.outputs.sha }}" \
@@ -193,7 +167,6 @@ jobs:
             --label "torch.package_index=${TORCH_PACKAGE_INDEX_URL}" \
             --label "rocm.package_index=${ROCM_PACKAGE_INDEX_URL}" \
             --label "rocm.version=${ROCM_VERSION}" \
-            --label "rocm.device_packages=${ROCM_DEVICE_PACKAGES}" \
             --tag "${primary}" \
             --tag "${dated}" \
             "${output_args[@]}" \
@@ -210,7 +183,6 @@ jobs:
             echo "| pytorch source | \`${PYTORCH_REPO}:${PYTORCH_BRANCH}\` |"
             echo "| source commit | \`${{ steps.resolve.outputs.sha }}\` |"
             echo "| ROCm version | \`${ROCM_VERSION}\` |"
-            echo "| ROCm device packages | \`${ROCM_DEVICE_PACKAGES}\` |"
             echo "| torch package index | \`${TORCH_PACKAGE_INDEX_URL}\` |"
             echo "| ROCm package index | \`${ROCM_PACKAGE_INDEX_URL}\` |"
             if [[ "${{ github.event_name }}" == "schedule" ]]; then
