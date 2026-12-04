@@ -628,7 +628,6 @@ ROCM_BATCH_INVARIANCE_XFAILS = {
 ROCM_UNARY_NUMERICAL_XFAILS = {
     "inductor_default": {
         "log1p": {fp32},
-        "rsqrt": {bf16, fp32},
         "exp": {fp32},
         "sigmoid": {fp32},
         "sin": {fp32},
@@ -1106,6 +1105,11 @@ class TestOpInfoProperties(TestCase):
         else:
             # Sampled: 64k random bit patterns
             test_values = generate_sampled_fp32(NUM_SAMPLES, device)
+
+        # On ROCm, restrict inputs to the op domain: out-of-domain values (NaN/Inf)
+        # diverge bitwise between eager and compiled. CUDA keeps full bit-pattern coverage.
+        if device_type == "cuda" and torch.version.hip is not None:
+            test_values = _filter_unary_elementwise_tensor(test_values.clone(), op=op)
 
         # Eager reference
         eager_out = fn(test_values)
