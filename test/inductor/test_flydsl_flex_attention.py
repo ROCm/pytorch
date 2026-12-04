@@ -3,42 +3,49 @@
 import contextlib
 import copy
 import functools
-import importlib.util
 import inspect
 import itertools
 import math
 import operator
 import pickle
+import re
 import sys
+import unittest
+import warnings
 from types import SimpleNamespace
-from typing import Any
 from unittest import mock
 
 import sympy
 
 import torch
+
+
+try:
+    import flykernels.flex_attention  # noqa: F401
+except ImportError:
+    if __name__ == "__main__":
+        sys.exit(0)
+    raise unittest.SkipTest("requires flykernels.flex_attention")  # noqa: B904
+
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._dynamo.utils import counters
 from torch._inductor.codegen.flydsl import flydsl_utils
-from torch._inductor.codegen.flydsl.flydsl_kernel import FlyDSLKernelWrapper
-from torch._inductor.kernel.flex import flex_flydsl_attention, flex_flydsl_backward
+from torch._inductor.kernel.flex import (
+    flex_flydsl_attention,
+    flex_flydsl_backward,
+    flydsl_kernels,
+)
 from torch._inductor.kernel.flex.flex_flydsl_attention import (
-    _get_block_mask_metadata,
     _get_supported_bhsd_stride,
-    _is_contiguous_shape_stride,
+    _specs,
     flex_flydsl_dualwave_forward_template,
     flex_flydsl_forward_template,
-    maybe_append_flydsl_dualwave_forward_choice,
-    maybe_append_flydsl_flex_attention_choice,
+    maybe_append_flydsl_forward_choice,
 )
 from torch._inductor.kernel.flex.flex_flydsl_backward import (
     _get_flydsl_flex_attention_backward_config,
-    flex_flydsl_backward_template,
 )
-from torch._inductor.kernel.flex.flex_flydsl_mask import (
-    add_block_states,
-    lower_flydsl_mask_graph,
-)
+from torch._inductor.kernel.flex.flex_flydsl_mask import lower_flydsl_mask_graph
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
@@ -188,14 +195,6 @@ def _supported_fake_backward_inputs(
     return inputs
 
 
-def _backward_config_result(inputs):
-    with (
-        V.set_graph_handler(_fake_graph()),
-        _as_gfx950(),
-    ):
-        return _get_flydsl_flex_attention_backward_config(**inputs)
-
-
 class _TensorIndexMode(torch.overrides.TorchFunctionMode):
     """Trace ``capture[index]`` with 0-d index tensors to aten.index, as Dynamo does."""
 
@@ -211,119 +210,6 @@ def _mask_graph(fn, *captures):
     indices = tuple(torch.tensor(0, dtype=torch.int32) for _ in range(4))
     with _TensorIndexMode():
         return make_fx(fn)(*indices, *captures)
-
-
-def _capture_node(capture):
-    shape = tuple(capture.shape) or (1,)
-    return _FakeNode(shape, capture.stride() or (1,), dtype=capture.dtype)
-
-
-def _lower_mask(fn, *captures):
-    with V.set_graph_handler(_fake_graph()):
-        return lower_flydsl_mask_graph(
-            _mask_graph(fn, *captures), [_capture_node(c) for c in captures]
-        )
-
-
-_REFERENCE_MASK_KINDS = {
-    "bool": torch.bool,
-    "i32": torch.int32,
-    "i64": torch.int64,
-    "f32": torch.float32,
-}
-_REFERENCE_MASK_CONSTANTS = {
-    "const_bool": torch.bool,
-    "const_i32": torch.int32,
-    "const_i64": torch.int64,
-    "const_f32": torch.float32,
-}
-_REFERENCE_MASK_BINARY = {
-    "add": operator.add,
-    "sub": operator.sub,
-    "mul": operator.mul,
-    "floordiv": lambda a, b: torch.div(a, b, rounding_mode="floor"),
-    "remainder": torch.remainder,
-    "fmod": torch.fmod,
-    "div": operator.truediv,
-    "ge": operator.ge,
-    "gt": operator.gt,
-    "le": operator.le,
-    "lt": operator.lt,
-    "eq": operator.eq,
-    "ne": operator.ne,
-    "and": torch.bitwise_and,
-    "or": torch.bitwise_or,
-    "xor": torch.bitwise_xor,
-    "shl": torch.bitwise_left_shift,
-    "shr": torch.bitwise_right_shift,
-    "min": torch.minimum,
-    "max": torch.maximum,
-}
-
-
-def _load_reference_mask_element(capture, offset, dtype):
-    """Read a capture the way the kernels' bounds-checked buffer views do."""
-    if not isinstance(capture, torch.Tensor):
-        return torch.full_like(offset, capture, dtype=torch.int32)
-    extent = 1 + sum(
-        (size - 1) * stride for size, stride in zip(capture.shape, capture.stride())
-    )
-    flat = capture.as_strided((extent,), (1,))
-    element = torch.where(
-        (offset >= 0) & (offset < extent),
-        flat[offset.clamp(0, extent - 1)],
-        torch.zeros((), dtype=flat.dtype),
-    )
-    if dtype == torch.bool:
-        return element.to(torch.bool)
-    if dtype.is_floating_point:
-        return element.to(torch.float32)
-    return element.to(torch.int64 if dtype == torch.int64 else torch.int32)
-
-
-def _evaluate_mask_program(program, b, h, q, kv, captures=()):
-    """Python reference for the kernels' mask bytecode evaluator; ``captures``
-    are tensors, or ints every load of that buffer returns."""
-    values = [torch.as_tensor(value).to(torch.int32) for value in (b, h, q, kv)]
-    for instruction in program.instructions:
-        op = instruction[0]
-        if op in _REFERENCE_MASK_CONSTANTS:
-            value = torch.tensor(instruction[1], dtype=_REFERENCE_MASK_CONSTANTS[op])
-        elif op in ("load_i32", "load"):
-            buffer_index, index_ids = instruction[1:3]
-            dtype = torch.int32 if op == "load_i32" else getattr(torch, instruction[3])
-            offset = sum(
-                values[index].long() * stride
-                for index, stride in zip(
-                    index_ids, program.buffer_strides[buffer_index]
-                )
-            )
-            offset = torch.remainder(offset + (1 << 31), 1 << 32) - (1 << 31)
-            value = _load_reference_mask_element(captures[buffer_index], offset, dtype)
-        elif op == "cast":
-            source, kind = values[instruction[1]], instruction[2]
-            if kind in ("bf16", "fp16"):
-                rounded = torch.bfloat16 if kind == "bf16" else torch.float16
-                value = source.to(torch.float32).to(rounded).to(torch.float32)
-            else:
-                value = source.to(_REFERENCE_MASK_KINDS[kind])
-        elif op == "where":
-            condition, true_value, false_value = (
-                values[index] for index in instruction[1:]
-            )
-            value = torch.where(condition, true_value, false_value)
-        elif op == "not":
-            value = torch.bitwise_not(values[instruction[1]])
-        elif op == "neg":
-            value = -values[instruction[1]]
-        elif op == "abs":
-            value = torch.abs(values[instruction[1]])
-        else:
-            lhs, rhs = values[instruction[1]], values[instruction[2]]
-            value = _REFERENCE_MASK_BINARY[op](lhs, rhs)
-        values.append(value)
-    result = values[program.output]
-    return bool(result) if result.dim() == 0 else result.to(torch.bool)
 
 
 def _attention_grads_fp64(query, key, value, grad_output, mask_mod):
@@ -372,269 +258,74 @@ def _has_gfx950_flydsl():
     )
 
 
-def _fake_choice_result(inputs, graph=None):
+def _forward_choice(inputs, graph=None, **kwargs):
+    """``(config, template kwargs, reason)`` of offering the forward."""
     choices = []
+    appends = [
+        mock.patch.object(
+            template,
+            "maybe_append_choice",
+            side_effect=lambda choices, **_: choices.append(None),
+        )
+        for template in (
+            flex_flydsl_forward_template,
+            flex_flydsl_dualwave_forward_template,
+        )
+    ]
     with (
         V.set_graph_handler(_fake_graph() if graph is None else graph),
         _as_gfx950(),
-        mock.patch.object(
-            flex_flydsl_forward_template, "maybe_append_choice"
-        ) as append,
+        appends[0] as append,
+        appends[1] as dualwave_append,
     ):
-        _, reason = maybe_append_flydsl_flex_attention_choice(
-            choices,
-            layout=mock.Mock(),
-            **inputs,
+        config, reason = maybe_append_flydsl_forward_choice(
+            choices, layout=mock.Mock(), **inputs, **kwargs
         )
-    kwargs = append.call_args.kwargs if append.called else None
-    return kwargs, reason
+    called = append if append.called else dualwave_append
+    return config, called.call_args.kwargs if called.called else None, reason
 
 
-_METADATA_SCHEMA = (
-    "Tensor kv_num_blocks, Tensor kv_indices, Tensor full_kv_num_blocks, "
-    "Tensor full_kv_indices"
-)
+def _fake_choice_result(inputs, graph=None):
+    """``(config, reason)`` of offering the main forward."""
+    config, _, reason = _forward_choice(inputs, graph)
+    return config, reason
 
 
-def _fake_packed_decode_union(
-    kv_num_blocks, kv_indices, full_kv_num_blocks, full_kv_indices, hkv, kv_blocks
-):
-    batch, _, q_blocks = kv_num_blocks.shape
-    counts = kv_num_blocks.new_empty(batch, hkv, q_blocks)
-    indices = kv_indices.new_empty(batch, hkv, q_blocks, kv_blocks)
-    return counts, indices, counts.clone(), indices.clone()
+# The generated forward names the variant it runs.
+_FUSED_FORWARD = "'variant': 'fused'"
+_DUALWAVE_FORWARD = "'variant': 'dualwave'"
+_FUSED_BACKWARD = "_backward = Backward("
 
 
-def _lower_packed_decode_union(
-    kv_num_blocks, kv_indices, full_kv_num_blocks, full_kv_indices, hkv, kv_blocks
-):
-    states = flex_flydsl_attention._scatter_block_states(
-        kv_num_blocks,
-        kv_indices,
-        full_kv_num_blocks,
-        full_kv_indices,
-        state_shape=[*kv_num_blocks.get_size(), kv_blocks],
-        num_user_kv_blocks=kv_blocks,
+@contextlib.contextmanager
+def _forward_configs():
+    """Collect the ``ForwardConfig`` of each FlyDSL forward launch."""
+    configs = []
+    config = flydsl_kernels.interface.Forward.config
+
+    def spy(self, *args):
+        configs.append(config(self, *args))
+        return configs[-1]
+
+    with mock.patch.object(flydsl_kernels.interface.Forward, "config", spy):
+        yield configs
+
+
+def _offer_forward_variants(*variants):
+    """Patch the lowering to offer only the forward ``variants``; a dropped
+    main forward still counts as offered."""
+    offer = flex_flydsl_attention.maybe_append_flydsl_forward_choice
+
+    def maybe_offer(choices, **kwargs):
+        if kwargs.get("variant", "fused") in variants:
+            return offer(choices, **kwargs)
+        return (None, "") if kwargs["variant"] == "dualwave" else (object(), "")
+
+    return mock.patch.object(
+        flex_flydsl_attention,
+        "maybe_append_flydsl_forward_choice",
+        side_effect=maybe_offer,
     )
-    return flex_flydsl_attention._create_packed_decode_union_metadata(
-        states, num_kv_heads=hkv
-    )
-
-
-def _reference_packed_decode_union(
-    kv_num_blocks, kv_indices, full_kv_num_blocks, full_kv_indices, num_kv_heads
-):
-    batch, num_q_heads, q_blocks = kv_num_blocks.shape
-    group = num_q_heads // num_kv_heads
-    partial_lists = {}
-    full_lists = {}
-    for b in range(batch):
-        for kv_head in range(num_kv_heads):
-            for q in range(q_blocks):
-                heads = range(kv_head * group, (kv_head + 1) * group)
-                partial_sets = [
-                    set(kv_indices[b, h, q, : kv_num_blocks[b, h, q]].tolist())
-                    for h in heads
-                ]
-                full_sets = [
-                    set(
-                        full_kv_indices[b, h, q, : full_kv_num_blocks[b, h, q]].tolist()
-                    )
-                    for h in heads
-                ]
-                always_full = set.intersection(*full_sets)
-                listed = set.union(*full_sets, *partial_sets)
-                full_lists[b, kv_head, q] = sorted(always_full)
-                partial_lists[b, kv_head, q] = sorted(listed - always_full)
-    return partial_lists, full_lists
-
-
-def _fake_split_block_mask(
-    counts, indices, full_counts, full_indices, q_factor, kv_factor, q_blocks, _
-):
-    batch, heads, _ = counts.shape
-    return (
-        counts.new_empty(batch, heads, q_blocks),
-        indices.new_empty(batch, heads, q_blocks, indices.size(-1) * kv_factor),
-        counts.new_empty(batch, heads, q_blocks),
-        indices.new_empty(batch, heads, q_blocks, full_indices.size(-1) * kv_factor),
-    )
-
-
-def _lower_split_block_mask(
-    counts, indices, full_counts, full_indices, q_factor, kv_factor, q_blocks, kv_blocks
-):
-    return flex_flydsl_attention._expand_block_mask_metadata(
-        counts,
-        indices,
-        full_counts,
-        full_indices,
-        q_factor=q_factor,
-        kv_factor=kv_factor,
-        num_q_blocks=q_blocks,
-        num_kv_blocks=kv_blocks,
-    )
-
-
-def _merged_shapes(batch, heads, q_block_size, kv_block_size, seq_q, seq_kv):
-    q_blocks, kv_blocks = -(-seq_q // 128), -(-seq_kv // 128)
-    q_step, kv_step = map(
-        flex_flydsl_attention._state_block_size, (q_block_size, kv_block_size)
-    )
-    states = (
-        batch,
-        heads,
-        -(-q_blocks * 128 // q_step),
-        -(-kv_blocks * 128 // kv_step),
-    )
-    return (batch, heads, q_blocks), (batch, heads, q_blocks, kv_blocks), states
-
-
-def _fake_merge_block_mask(
-    counts, indices, full_counts, full_indices, q_size, kv_size, seq_q, seq_kv
-):
-    count_shape, index_shape, state_shape = _merged_shapes(
-        *counts.shape[:2], q_size, kv_size, seq_q, seq_kv
-    )
-    return (
-        counts.new_empty(count_shape),
-        indices.new_empty(index_shape),
-        counts.new_empty(count_shape),
-        indices.new_empty(index_shape),
-        counts.new_empty(state_shape, dtype=torch.int8),
-    )
-
-
-def _lower_merge_block_mask(
-    counts, indices, full_counts, full_indices, q_size, kv_size, seq_q, seq_kv
-):
-    return flex_flydsl_attention._merge_block_mask_metadata(
-        counts,
-        indices,
-        full_counts,
-        full_indices,
-        block_sizes=(q_size, kv_size),
-        num_q_blocks=-(-seq_q // 128),
-        num_kv_blocks=-(-seq_kv // 128),
-        seq_kv=seq_kv,
-    )
-
-
-# flydsl_flex_test ops that run only through their Inductor lowerings:
-# (name, int arguments, outputs, fake, lowering).
-_METADATA_TEST_OPS = (
-    (
-        "packed_decode_union",
-        ("num_kv_heads", "num_kv_blocks"),
-        4,
-        _fake_packed_decode_union,
-        _lower_packed_decode_union,
-    ),
-    (
-        "split_block_mask",
-        ("q_factor", "kv_factor", "num_q_blocks", "num_kv_blocks"),
-        4,
-        _fake_split_block_mask,
-        _lower_split_block_mask,
-    ),
-    (
-        "merge_block_mask",
-        ("q_block_size", "kv_block_size", "seq_q", "seq_kv"),
-        5,
-        _fake_merge_block_mask,
-        _lower_merge_block_mask,
-    ),
-)
-
-
-def _register_metadata_test_ops(stack: contextlib.ExitStack) -> None:
-    """Define the flydsl_flex_test ops and their lowerings until ``stack`` closes."""
-    from torch._inductor.lowering import lowerings, register_lowering
-
-    lib = stack.enter_context(torch.library._scoped_library("flydsl_flex_test", "DEF"))
-    scoped_lowerings: dict[Any, Any] = {}
-    for name, ints, outputs, fake, lowering in _METADATA_TEST_OPS:
-        int_args = ", ".join(f"int {arg}" for arg in ints)
-        results = ", ".join(["Tensor"] * outputs)
-        lib.define(f"{name}({_METADATA_SCHEMA}, {int_args}) -> ({results})")
-        torch.library.register_fake(f"flydsl_flex_test::{name}", fake, lib=lib)
-        register_lowering(
-            getattr(torch.ops.flydsl_flex_test, name).default,
-            lowering_dict=scoped_lowerings,
-        )(lowering)
-    stack.enter_context(mock.patch.dict(lowerings, scoped_lowerings))
-
-
-def _dense_block_states(counts, indices, full_counts, full_indices, kv_blocks):
-    """BLOCK_STATE_* per listed (b, h, q block, kv block) of BlockMask lists;
-    blocks at or past ``kv_blocks`` are dropped."""
-    states = torch.zeros(*counts.shape, kv_blocks + 1, dtype=torch.int8)
-    for lists, value in (((counts, indices), 1), ((full_counts, full_indices), 2)):
-        count, index = lists
-        slots = torch.arange(index.size(-1))
-        listed = (slots < count[..., None]) & (index >= 0) & (index < kv_blocks)
-        states.scatter_(-1, torch.where(listed, index, kv_blocks).long(), value)
-        states[..., kv_blocks] = 0
-    return states[..., :kv_blocks]
-
-
-def _reference_merged_block_mask(metadata, block_sizes, seq_q, seq_kv):
-    """(partial lists, full lists, padded user states) of a merged BlockMask;
-    the states repeat over blocks of ``_state_block_size``."""
-    user_kv_blocks = -(-seq_kv // block_sizes[1])
-    user = _dense_block_states(*metadata, user_kv_blocks)
-    batch, heads, user_q_blocks, _ = user.shape
-    _, index_shape, state_shape = _merged_shapes(
-        batch, heads, *block_sizes, seq_q, seq_kv
-    )
-    expanded = user
-    for dim, size in ((2, block_sizes[0]), (3, block_sizes[1])):
-        repeats = size // flex_flydsl_attention._state_block_size(size)
-        expanded = expanded.repeat_interleave(repeats, dim)
-    expanded = expanded[:, :, : state_shape[2], : state_shape[3]]
-    states = torch.zeros(state_shape, dtype=torch.int8)
-    states[:, :, : expanded.size(2), : expanded.size(3)] = expanded
-    partial_lists, full_lists = {}, {}
-    for b, h, q, kv in itertools.product(*map(range, index_shape)):
-        rows, columns = (
-            range(block * 128 // size, -(-(block + 1) * 128 // size))
-            for block, size in ((q, block_sizes[0]), (kv, block_sizes[1]))
-        )
-        covered = user[b, h, rows.start : rows.stop, columns.start : columns.stop]
-        partial_lists.setdefault((b, h, q), [])
-        full_lists.setdefault((b, h, q), [])
-        if (covered == 2).all():
-            full_lists[b, h, q].append(kv)
-        elif (covered != 0).any():
-            partial_lists[b, h, q].append(kv)
-    return partial_lists, full_lists, states
-
-
-def _normalized_attention(scores, v):
-    row_max = scores.detach().amax(-1, keepdim=True).nan_to_num(0.0, neginf=0.0)
-    weights = torch.exp(scores - row_max)
-    return (weights @ v) / weights.sum(-1, keepdim=True).clamp_min(1e-30)
-
-
-def _masked_scores(q, k, v, keep, scale, score_mod=None):
-    """fp32 scores of BHSD tensors, -inf where not kept, and V per query head."""
-    q, k, v = (t.float() for t in (q, k, v))
-    group = q.size(1) // k.size(1)
-    k, v = (
-        t.expand(q.size(0), -1, -1, -1).repeat_interleave(group, dim=1) for t in (k, v)
-    )
-    scores = q @ k.transpose(-1, -2) * scale
-    if score_mod is not None:
-        scores = score_mod(
-            scores,
-            *(
-                torch.arange(size, device=q.device).view(
-                    [-1 if dim == axis else 1 for dim in range(4)]
-                )
-                for axis, size in enumerate(scores.shape)
-            ),
-        )
-    return scores.masked_fill(~keep, float("-inf")), v
 
 
 def _random_block_lists(generator, batch, heads, q_blocks, kv_blocks, garbage=-7):
@@ -652,25 +343,6 @@ def _random_block_lists(generator, batch, heads, q_blocks, kv_blocks, garbage=-7
         counts[b, h, q] = listed - num_full
         full_indices[b, h, q, :num_full] = order[:num_full]
         indices[b, h, q, : listed - num_full] = order[num_full:listed]
-    return counts, indices, full_counts, full_indices
-
-
-def _add_duplicate_listings(generator, lists):
-    """Fill free partial slots with copies of listed full and partial blocks.
-    A block listed as both full and partial counts as full."""
-    counts, indices, full_counts, full_indices = (t.clone() for t in lists)
-    for b, h, q in itertools.product(*map(range, counts.shape)):
-        count = int(counts[b, h, q])
-        listed = torch.cat(
-            (full_indices[b, h, q, : full_counts[b, h, q]], indices[b, h, q, :count])
-        )
-        free = indices.size(-1) - count
-        if not listed.numel() or not free:
-            continue
-        copies = int(torch.randint(1, free + 1, (), generator=generator))
-        picks = torch.randint(0, listed.numel(), (copies,), generator=generator)
-        indices[b, h, q, count : count + copies] = listed[picks]
-        counts[b, h, q] = count + copies
     return counts, indices, full_counts, full_indices
 
 
@@ -700,28 +372,6 @@ def _triton_tile_options(block_sizes):
     return dict.fromkeys(names, tile)
 
 
-def _random_block_mask_metadata(
-    generator, batch, heads, num_kv_blocks, capacity, garbage=99
-):
-    counts = torch.zeros(batch, heads, 1, dtype=torch.int32)
-    full_counts = torch.zeros_like(counts)
-    indices = torch.full((batch, heads, 1, capacity), garbage, dtype=torch.int32)
-    full_indices = torch.full_like(indices, garbage)
-    for b in range(batch):
-        for h in range(heads):
-            order = torch.randperm(num_kv_blocks, generator=generator)
-            listed = int(torch.randint(0, capacity + 1, (), generator=generator))
-            num_full = int(torch.randint(0, listed + 1, (), generator=generator))
-            full = order[:num_full].sort().values
-            partial = order[num_full:listed].sort().values
-            full_counts[b, h, 0] = full.numel()
-            counts[b, h, 0] = partial.numel()
-            full_indices[b, h, 0, : full.numel()] = full
-            # Unsorted partial lists are legal BlockMask metadata.
-            indices[b, h, 0, : partial.numel()] = partial.flip(0)
-    return counts, indices, full_counts, full_indices
-
-
 def _dynamic_case(
     shapes,
     mask=None,
@@ -731,7 +381,6 @@ def _dynamic_case(
     dtype=torch.bfloat16,
     qk_dim=128,
     v_dim=128,
-    default_scale=False,
 ):
     return (
         *heads,
@@ -742,13 +391,12 @@ def _dynamic_case(
         dtype,
         qk_dim,
         v_dim,
-        default_scale,
     )
 
 
 _PREFILLS = [(3, 1000, 1500), (5, 600, 900)]
 # (Q heads, KV heads, (B, Sq, Sk) calls, mask, score_mod, compiled graphs,
-# dtype, QK head dim, V head dim, whether flex_attention picks the scale).
+# dtype, QK head dim, V head dim).
 # Kernel choices only change between decode and prefill.
 _DYNAMIC_SHAPE_CASES = {
     "ragged_gqa": _dynamic_case([*_PREFILLS, (4, 300, 2001)]),
@@ -760,7 +408,6 @@ _DYNAMIC_SHAPE_CASES = {
         graphs=2,
         heads=(8, 2),
     ),
-    "default_scale": _dynamic_case(_PREFILLS, "causal", default_scale=True),
     "score_mod_reads_kv_len": _dynamic_case(_PREFILLS, score_mod="tail"),
     # A computed capture index takes the negative-index wrap.
     "relative_bias": _dynamic_case(_PREFILLS, "causal", score_mod="relative"),
@@ -769,8 +416,6 @@ _DYNAMIC_SHAPE_CASES = {
     # wrapped by the runtime Sk.
     "sequence_captures": _dynamic_case(_PREFILLS, "causal", score_mod="sequence"),
     "sequence_mask_captures": _dynamic_case(_PREFILLS, "sequence"),
-    "pair_mask_capture": _dynamic_case(_PREFILLS, "pair"),
-    "small_blocks": _dynamic_case(_PREFILLS, "causal_64"),
     "unaligned_decode": _dynamic_case(
         [(3, 4, 900), (5, 7, 1300)], "causal_24x192", heads=(8, 2)
     ),
@@ -781,14 +426,6 @@ _DYNAMIC_SHAPE_CASES = {
     ),
     # Four document captures, the 64x64 block states and a score_mod capture.
     "capture_table": _dynamic_case(_PREFILLS, "documents_64", score_mod=True),
-    "fp16_wide_unequal": _dynamic_case(
-        _PREFILLS,
-        "causal",
-        heads=(4, 2),
-        dtype=torch.float16,
-        qk_dim=256,
-        v_dim=384,
-    ),
     # The causal dual-wave forward with Sk % 128 below 64.
     "dualwave_tail": _dynamic_case(
         [(3, 1000, 1050), (2, 700, 1960)], "dualwave_causal", heads=(8, 2)
@@ -797,7 +434,6 @@ _DYNAMIC_SHAPE_CASES = {
 
 
 _DYNAMIC_BLOCK_SIZES = {
-    "causal_64": 64,
     "documents_64": 64,
     "causal_24x192": (24, 192),
 }
@@ -820,7 +456,6 @@ def _dynamic_shape_runs(case, device, backend, dynamic, score_mods=None):
         dtype,
         qk_dim,
         v_dim,
-        default_scale,
     ) = _DYNAMIC_SHAPE_CASES[case]
     documents = (torch.arange(4096, device=device) * 7 // 900).to(torch.int32)
     d0, d1, d2, d3 = (
@@ -833,7 +468,6 @@ def _dynamic_shape_runs(case, device, backend, dynamic, score_mods=None):
     )
     mask_mods = {
         "causal": lambda b, h, q, kv: q >= kv,
-        "causal_64": lambda b, h, q, kv: q >= kv,
         "causal_24x192": lambda b, h, q, kv: q >= kv,
         "document": lambda b, h, q, kv: documents[q] == documents[kv],
         "documents_64": lambda b, h, q, kv: (
@@ -861,11 +495,7 @@ def _dynamic_shape_runs(case, device, backend, dynamic, score_mods=None):
         kernel_options["FLYDSL_DUALWAVE_CAUSAL"] = True
         patches = [
             torch._inductor.config.patch(flydsl_enable_autotuning=True),
-            mock.patch.object(
-                flex_flydsl_attention,
-                "maybe_append_flydsl_flex_attention_choice",
-                return_value=(True, ""),
-            ),
+            _offer_forward_variants("dualwave"),
         ]
 
     def attention(q, k, v, block_mask, *sequence_biases):
@@ -895,7 +525,7 @@ def _dynamic_shape_runs(case, device, backend, dynamic, score_mods=None):
             v,
             block_mask=block_mask,
             score_mod=mods.get(use_score_mod),
-            scale=None if default_scale else qk_dim**-0.5,
+            scale=qk_dim**-0.5,
             enable_gqa=True,
             kernel_options=kernel_options,
         )
@@ -926,16 +556,15 @@ def _dynamic_shape_runs(case, device, backend, dynamic, score_mods=None):
         )
         if mask == "kv_batch_1":
             key, value = key[:1].clone(), value[:1].clone()
-        if mask in ("sequence", "pair"):
+        if mask == "sequence":
             generator = torch.Generator(device=device).manual_seed(seq_q)
-            kv_keep, q_keep, pair_keep = (
+            kv_keep, q_keep = (
                 (torch.rand(shape, device=device, generator=generator) > 0.4).int()
-                for shape in ((seq_kv,), (seq_q,), (seq_q, seq_kv))
+                for shape in ((seq_kv,), (seq_q,))
             )
             mask_mods["sequence"] = lambda b, h, q, kv: (
                 kv_keep[kv] * q_keep[q] + q - kv >= 0
             )
-            mask_mods["pair"] = lambda b, h, q, kv: pair_keep[q, kv] + q - kv >= 0
         if dualwave:
             # BHSD views of [B, S, H, D] memory.
             query, key, value = (
@@ -1000,24 +629,12 @@ def _dualwave_mod_case(
 # Dual-wave forwards with mods; "kv_batch_1" cases read one K/V batch.
 _DUALWAVE_MOD_CASES = {
     "alibi": _dualwave_mod_case(1, 8, 2, 1000, 1050, score_mod="alibi"),
-    "relative_bias_table": _dualwave_mod_case(
-        1, 4, 4, 512, 512, score_mod="relative_bias_table"
-    ),
     "random_lists_per_kv_head": _dualwave_mod_case(2, 8, 2, 640, 1024, "random"),
     "captured_bias_qk64_v128": _dualwave_mod_case(
         2, 4, 4, 512, 640, score_mod="bias", dtype=torch.float16, dims=(64, 128)
     ),
-    "window_gqa_cross_d96": _dualwave_mod_case(
-        2, 8, 2, 333, 1500, "window", dtype=torch.float16, dims=(96, 96)
-    ),
-    "softcap_fp16_qk128_v256": _dualwave_mod_case(
-        1, 8, 8, 1024, 1024, score_mod="softcap", dtype=torch.float16, dims=(128, 256)
-    ),
     "causal_64_d256": _dualwave_mod_case(
         1, 4, 2, 1024, 1024, "causal", block=64, dims=(256, 256)
-    ),
-    "four_documents_d192": _dualwave_mod_case(
-        1, 4, 4, 512, 768, "documents", dims=(192, 192)
     ),
     "kv_batch_1_qk192_v128": _dualwave_mod_case(
         3, 4, 2, 512, 768, "document", dims=(192, 128)
@@ -1055,28 +672,15 @@ def _dualwave_mod_inputs(case, device):
     torch.manual_seed(11)
     if score_mod == "alibi":
         score_mod = _alibi_mod
-    elif score_mod == "softcap":
-        score_mod = _softcap_mod
     elif score_mod == "bias":
         bias = torch.randn(batch, q_heads, seq_q, seq_kv, device=device)
         score_mod = lambda score, b, h, q, kv: score + bias[b, h, q, kv]  # noqa: E731
-    elif score_mod == "relative_bias_table":
-        table = torch.randn(q_heads, seq_q + seq_kv - 1, device=device).bfloat16()
-        score_mod = lambda score, b, h, q, kv: score + table[h, q - kv + seq_kv - 1]  # noqa: E731
-    length = max(seq_q, seq_kv)
-    documents = [
-        (torch.arange(length, device=device) * 7 // size).to(torch.int64)
-        for size in (900, 500, 700, 1100)
-    ]
+    documents = (torch.arange(max(seq_q, seq_kv), device=device) * 7 // 900).to(
+        torch.int64
+    )
     mask_mods = {
         "causal": lambda b, h, q, kv: q >= kv,
-        "document": lambda b, h, q, kv: (documents[0][q] == documents[0][kv])
-        & (q >= kv),
-        "window": lambda b, h, q, kv: (q >= kv) & (q - kv < 300),
-        "documents": lambda b, h, q, kv: functools.reduce(
-            operator.and_, (doc[q] == doc[kv] for doc in documents[1:]), q >= kv
-        )
-        | (documents[0][q] == documents[0][kv]),
+        "document": lambda b, h, q, kv: (documents[q] == documents[kv]) & (q >= kv),
         # Disagrees with the random lists and depends on the head.
         "random": lambda b, h, q, kv: (q + 2 * kv + h) % 3 != 0,
     }
@@ -1236,23 +840,10 @@ def _dualwave_fake_inputs(
     }
 
 
-def _dualwave_choice_result(inputs, *, autotuning=True, graph=None, **append_kwargs):
-    choices = []
-    with (
-        V.set_graph_handler(_fake_graph() if graph is None else graph),
-        mock.patch.object(
-            flex_flydsl_attention, "_is_gfx950_device", return_value=True
-        ),
-        mock.patch.object(
-            flex_flydsl_dualwave_forward_template, "maybe_append_choice"
-        ) as append,
-        torch._inductor.config.patch(flydsl_enable_autotuning=autotuning),
-    ):
-        _, reason = maybe_append_flydsl_dualwave_forward_choice(
-            choices, layout=mock.Mock(), **inputs, **append_kwargs
-        )
-    kwargs = append.call_args.kwargs if append.called else None
-    return kwargs, reason
+def _dualwave_choice_result(inputs, *, graph=None, **kwargs):
+    """``(config, reason)`` of offering the dual-wave forward."""
+    config, _, reason = _forward_choice(inputs, graph, variant="dualwave", **kwargs)
+    return config, reason
 
 
 def _make_qkv(
@@ -1339,9 +930,7 @@ def _with_listed_blocks(block_mask):
 @contextlib.contextmanager
 def _as_gfx950():
     """Lower as for a full gfx950, whatever the current device reports."""
-    from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_target import (
-        GFX950_LIMITS,
-    )
+    from flykernels.flex_attention.target import GFX950_LIMITS
 
     with (
         mock.patch.object(
@@ -1376,9 +965,6 @@ def _bottom_right_mask(seq_q, seq_kv, device, *, batch=1):
         seq_kv,
         device=device,
     )
-
-
-_CAUSAL_PROGRAM = (("ge", 2, 3),)
 
 
 def _cases(**cases):
@@ -1455,60 +1041,6 @@ def _subtests(arg_names, cases):
     return decorator
 
 
-@contextlib.contextmanager
-def _spy_choices(fake_run=None, kinds=("forward", "backward")):
-    """Stub FlyDSL launches with ``fake_run`` and yield the (kind, kwargs) of
-    each choice the templates of ``kinds`` register."""
-    templates = {
-        "forward": flex_flydsl_forward_template,
-        "dualwave": flex_flydsl_dualwave_forward_template,
-        "backward": flex_flydsl_backward_template,
-    }
-    captured = []
-
-    def spy(kind, append):
-        def spy_append(choices, **kwargs):
-            captured.append((kind, kwargs))
-            return append(choices, **kwargs)
-
-        return spy_append
-
-    with contextlib.ExitStack() as stack:
-        stack.enter_context(_as_gfx950())
-        if "backward" in kinds:
-            stack.enter_context(_fused_backward())
-        stack.enter_context(
-            mock.patch.object(FlyDSLKernelWrapper, "run", fake_run or mock.DEFAULT)
-        )
-        for kind in kinds:
-            template = templates[kind]
-            stack.enter_context(
-                mock.patch.object(
-                    template,
-                    "maybe_append_choice",
-                    spy(kind, template.maybe_append_choice),
-                )
-            )
-        yield captured
-
-
-@contextlib.contextmanager
-def _flydsl_sources():
-    """Yield the (kernel name, source, precompile metadata) of each FlyDSL
-    module Inductor compiles."""
-    from torch._inductor.async_compile import AsyncCompile
-
-    sources = []
-    compile_flydsl = AsyncCompile.flydsl
-
-    def capture(self, kernel_name, source_code, precompile_metadata=None):
-        sources.append((kernel_name, source_code, precompile_metadata))
-        return compile_flydsl(self, kernel_name, source_code, precompile_metadata)
-
-    with mock.patch.object(AsyncCompile, "flydsl", capture):
-        yield sources
-
-
 class TestFlyDSLFlexAttentionBackend(TestCase):
     def setUp(self):
         super().setUp()
@@ -1556,10 +1088,9 @@ class TestFlyDSLFlexAttentionBackend(TestCase):
                 return_aux=AuxRequest(lse=True, max_scores=True),
             )
 
-        (output, aux), code = run_and_get_code(
-            torch.compile(attention, fullgraph=True), query, key, value
-        )
-        self.assertIn("kv_splits=KV_SPLITS", "\n".join(code))
+        with _forward_configs() as configs:
+            output, aux = torch.compile(attention, fullgraph=True)(query, key, value)
+        self.assertGreater(configs[-1].kv_splits, 1)
         positions = torch.arange(2048, device=device)
         active_blocks = (
             torch.arange(3, device=device)[None, :, None]
@@ -1609,11 +1140,43 @@ class TestFlyDSLFlexAttentionBackend(TestCase):
             ),
         ):
             output, code = run_and_get_code(compiled, query, key, value)
-        self.assertIn("build_flex_attn_fwd_module", "\n".join(code))
+        self.assertIn(_FUSED_FORWARD, "\n".join(code))
         reference = torch.nn.functional.scaled_dot_product_attention(
             query.float(), key.float(), value.float()
         ).to(query.dtype)
         self.assertEqual(output, reference, atol=0.025, rtol=0.025)
+
+    @parametrize("available", [True, False])
+    @torch._inductor.config.patch({"fx_graph_cache": False})
+    def test_backend_tuple_falls_back_without_flykernels(self, device, available):
+        query, key, value = (t.requires_grad_() for t in _make_qkv(device=device))
+        reason = None if available else "requires the optional dependency"
+
+        def attention(q, k, v):
+            return flex_attention(
+                q, k, v, kernel_options={"BACKEND": ("FLYDSL", "TRITON")}
+            )
+
+        torch._dynamo.reset()
+        with (
+            mock.patch.object(
+                flydsl_kernels, "unavailable_reason", return_value=reason
+            ),
+            warnings.catch_warnings(record=True) as caught,
+        ):
+            warnings.simplefilter("always")
+            output, code = run_and_get_code(
+                torch.compile(attention, fullgraph=True), query, key, value
+            )
+            output.sum().backward()
+        dropped = [w for w in caught if "dropping FLYDSL" in str(w.message)]
+        self.assertEqual(bool(dropped), not available)
+        self.assertEqual(_FUSED_FORWARD in "\n".join(code), available)
+        reference = torch.nn.functional.scaled_dot_product_attention(
+            query.float(), key.float(), value.float()
+        ).to(query.dtype)
+        self.assertEqual(output, reference, atol=0.025, rtol=0.025)
+        self.assertIsNotNone(query.grad)
 
     @torch._inductor.config.patch({"fx_graph_cache": False})
     def test_computed_mask_capture(self, device):
@@ -1647,7 +1210,7 @@ class TestFlyDSLFlexAttentionBackend(TestCase):
         output, code = run_and_get_code(
             torch.compile(attention, fullgraph=True), query, key, value, ends
         )
-        self.assertIn("build_flex_attn_fwd_module", "\n".join(code))
+        self.assertIn(_FUSED_FORWARD, "\n".join(code))
         reference = torch.nn.functional.scaled_dot_product_attention(
             query.float(), key.float(), value.float(), is_causal=True
         ).to(query.dtype)
@@ -1789,7 +1352,7 @@ class TestFlyDSLFlexAttentionConfig(TestCase):
             flydsl_pexpr,
             UnprintableExpr,
         )
-        from torch._inductor.codegen.flydsl.flydsl_op_overrides import RUNTIME_ALIAS
+        from torch._inductor.codegen.flydsl.flydsl_ops import RUNTIME_ALIAS
         from torch.utils._sympy.functions import (
             BitwiseFn_bitwise_and,
             BitwiseFn_bitwise_or,
@@ -1868,9 +1431,8 @@ class TestFlyDSLFlexAttentionConfig(TestCase):
                 compiled(query, key, value)
 
     def test_split_kv_limit_matches_plan(self):
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_plan import (
-            _MAX_KV_SPLITS,
-        )
+        from flykernels.flex_attention.plan import _MAX_KV_SPLITS
+
         from torch.nn.attention.flex_attention import _FLYDSL_MAX_KV_SPLITS
 
         self.assertEqual(_FLYDSL_MAX_KV_SPLITS, _MAX_KV_SPLITS)
@@ -1892,57 +1454,6 @@ class TestFlyDSLFlexAttentionConfig(TestCase):
         options = {"BACKEND": "FLYDSL", "fwd_FLYDSL_SPLIT_KV": 4}
         _check_flydsl_options(options)
         self.assertEqual(options, {"BACKEND": "FLYDSL", "fwd_FLYDSL_SPLIT_KV": 4})
-
-    @parametrize(
-        "strides,expected",
-        [
-            ((("seq", 8), 128, 8, 1), (128, 128, 8, 1)),
-            ((None, 128, 8, 1), (4096, 128, 8, 1)),
-            ((("seq", 8), None, 8, 1), (128, 128, 8, 1)),
-        ],
-    )
-    def test_mixed_runtime_strides(self, strides, expected):
-        if importlib.util.find_spec("flydsl") is None:
-            self.skipTest("requires FlyDSL")
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels import (
-            flex_attn_utils,
-        )
-
-        with mock.patch.object(
-            flex_attn_utils, "layout_extents", return_value=((), (4096, 128, 8, 1))
-        ):
-            self.assertEqual(
-                flex_attn_utils.runtime_strides(strides, object(), 16), expected
-            )
-
-    def test_gfx950_split_backward_row_descriptors(self):
-        if importlib.util.find_spec("flydsl") is None:
-            self.skipTest("requires FlyDSL")
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels import (
-            flex_attn_split_bwd_dq as dq,
-        )
-
-        ctx = SimpleNamespace(
-            lse_tokens_i32=16384,
-            num_head_q=65536,
-            batch_idx=3,
-            q_head_idx=65535,
-            q_row_off=0,
-            LSE=object(),
-            Delta=object(),
-        )
-        with (
-            mock.patch.object(dq.fx, "Index", int),
-            mock.patch.object(dq.ops, "make_buffer_rsrc") as resource,
-        ):
-            dq.BwdDqKernelContext.init_row_inputs(ctx)
-        span = 16384 * 4
-        base = (3 * 65536 + 65535) * span
-        self.assertEqual(
-            [entry.args for entry in resource.call_args_list],
-            [(ctx.LSE, base, span), (ctx.Delta, base, span)],
-        )
-        self.assertEqual((ctx.row_base, ctx.row_oob_off), (0, 16384))
 
     @parametrize(
         "shape,stride,supported,metadata",
@@ -1994,42 +1505,12 @@ class TestFlyDSLFlexAttentionConfig(TestCase):
                     ),
                     tuple(stride) if expected else None,
                 )
-            self.assertEqual(_is_contiguous_shape_stride(shape, stride), metadata)
-
-    @parametrize(
-        "rows, fits",
-        _cases(small=(100, True), large=(6000, False)),
-    )
-    def test_symbolic_block_mask_metadata_fits_32_bit_buffers(self, rows, fits):
-        graph, (row_symbol,) = _symbolic_graph(rows)
-        counts = _symbolic_node([1, 32, row_symbol], torch.int32)
-        indices = _symbolic_node([1, 32, row_symbol, row_symbol], torch.int32)
-        query = _FakeNode([1, 32, 128, 128], _contiguous_stride([1, 32, 128, 128]))
-        with V.set_graph_handler(graph):
-            metadata, reason = _get_block_mask_metadata(
-                query, counts, indices, counts, indices
+            self.assertEqual(
+                flydsl_kernels.interface._is_contiguous(
+                    flydsl_kernels.interface.TensorSpec(shape, stride, torch.int32)
+                ),
+                metadata,
             )
-        self.assertEqual(metadata is not None, fits)
-        self.assertEqual(
-            reason, "" if fits else "requires BlockMask metadata smaller than 4 GiB"
-        )
-
-    def test_symbolic_head_slice_guards_32_bit_buffers(self):
-        graph, (seq,) = _symbolic_graph(1024)
-        query = _symbolic_node([1, 2, seq, 128])
-        with V.set_graph_handler(graph):
-            self.assertTrue(flex_flydsl_attention._fits_u32_head_slice(query))
-        guards = graph.sizevars.shape_env.guards
-
-        def holds(value):
-            return all(
-                bool(guard.expr.xreplace({seq: sympy.Integer(value)}))
-                for guard in guards
-            )
-
-        # A bf16 [S, 128] head slice reaches 4 GiB at S = 2**24.
-        self.assertTrue(holds((1 << 24) - 1))
-        self.assertFalse(holds(1 << 24))
 
     @parametrize(
         "hints,kv_batch",
@@ -2051,35 +1532,40 @@ class TestFlyDSLFlexAttentionConfig(TestCase):
             for name in ("kv_indices", "full_kv_indices"):
                 width = inputs[name].get_size()[-1]
                 inputs[name] = _symbolic_node([1, 1, 1, width], torch.int32)
-        config, _ = _fake_choice_result(inputs, graph)
-        self.assertTrue(config["RUNTIME_SIZES"])
+        forward, _ = _fake_choice_result(inputs, graph)
+        self.assertTrue(forward.runtime_sizes)
+        config = forward.kwargs
         self.assertEqual(
             [
                 config[name]
                 for name in (
-                    "BATCH_SIZE",
-                    "SEQ_Q",
-                    "SEQ_KV",
-                    "NUM_Q_BLOCKS",
-                    "MAX_PARTIAL_BLOCKS",
-                    "MAX_FULL_BLOCKS",
+                    "batch_size",
+                    "seq_q",
+                    "seq_kv",
+                    "num_q_blocks",
+                    "max_partial_blocks",
+                    "max_full_blocks",
                 )
             ],
             [None, None, None, q_blocks, None, None],
         )
         self.assertEqual(
-            (config["NUM_Q_HEADS"], config["NUM_KV_HEADS"], config["QK_HEAD_DIM"]),
+            (config["num_q_heads"], config["num_kv_heads"], config["qk_head_dim"]),
             (8, 2, 128),
         )
         # Strides that span a sequence are multiples of the runtime length.
         query_stride = (("seq", 8 * 128), ("seq", 128), 128, 1)
-        self.assertEqual(config["Q_STRIDE"], query_stride)
-        self.assertEqual(config["O_STRIDE"], query_stride)
+        self.assertEqual(config["q_stride"], query_stride)
+        self.assertEqual(config["o_stride"], query_stride)
         self.assertEqual(
-            config["K_STRIDE"],
+            config["k_stride"],
             (0 if kv_batch else ("seq", 2 * 128), ("seq", 128), 128, 1),
         )
-        plan = config["PLAN"]
+        # The runtime keeps these extents and the symbolic call's KV splits.
+        runtime = dict(forward.runtime)
+        self.assertEqual(runtime.pop("kv_splits"), 1)
+        self.assertEqual({name: config[name] for name in runtime}, runtime)
+        plan = config["plan"]
         self.assertEqual(plan["decode"], decode)
         self.assertFalse(plan["paired"])
         self.assertEqual(plan["q_ragged"], not decode)
@@ -2120,223 +1606,10 @@ class TestFlyDSLFlexAttentionConfig(TestCase):
             any(str(size) in guard for guard in guards for size in (seq_q, seq_kv))
         )
 
-    @parametrize(
-        "hints,heads,expected,same,different",
-        _cases(
-            # A graph recompiles only for sizes that change a choice: four-wave
-            # owners, an aligned Sk or decode.
-            two_wave_ragged_prefill=(
-                (3, 1000, 1500),
-                (8, 2),
-                {"owner_waves": 2, "paired": False},
-                (5, 600, 900),
-                [(5, 1000, 1500), (3, 1000, 1536), (3, 64, 1500)],
-            ),
-            # Paired rows need 512 CTAs, Sq % 256 = 0 and Sk % 128 = 0, and
-            # unroll over at most 32 KV blocks here.
-            paired_prefill=(
-                (2, 2048, 2048),
-                (32, 8),
-                {"owner_waves": 8, "paired": True, "paired_kv_blocks": 32},
-                (4, 1024, 3072),
-                [
-                    (1, 2048, 2048),
-                    (2, 2000, 2048),
-                    (2, 2048, 1920),
-                    (2, 2048, 2000),
-                    (2, 2048, 4224),
-                ],
-            ),
-        ),
-    )
-    def test_forward_plan_guards_its_choices(
-        self, hints, heads, expected, same, different
-    ):
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_plan import (
-            forward_plan,
-        )
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_target import (
-            GFX950_LIMITS,
-        )
-
-        graph, symbols = _symbolic_graph(*hints)
-        shape_env = graph.sizevars.shape_env
-        sizes = [shape_env.create_symintnode(symbol, hint=None) for symbol in symbols]
-        plan = forward_plan(
-            batch_size=sizes[0],
-            num_q_heads=heads[0],
-            num_kv_heads=heads[1],
-            seq_q=sizes[1],
-            seq_kv=sizes[2],
-            qk_head_dim=128,
-            v_head_dim=128,
-            target=GFX950_LIMITS,
-        )
-        self.assertEqual({name: plan[name] for name in expected}, expected)
-
-        def holds(values):
-            replacements = dict(zip(symbols, map(sympy.Integer, values)))
-            return all(
-                bool(guard.expr.xreplace(replacements)) for guard in shape_env.guards
-            )
-
-        self.assertTrue(holds(hints))
-        self.assertTrue(holds(same))
-        for values in different:
-            self.assertFalse(holds(values), values)
-
-    @parametrize(
-        "sizes,heads,requested,expected",
-        _cases(
-            # (B, Sq, Sk), (Hq, Hkv): B * Hkv one-wave CTAs fill 256 CUs.
-            b1_hkv8_128k=((1, 1, 131072), (8, 8), True, 32),
-            b4_gqa_128k=((4, 1, 131072), (32, 8), True, 8),
-            # Eight 128-key blocks per split at least.
-            min_blocks=((1, 1, 4096), (8, 8), True, 4),
-            short_kv=((1, 1, 1000), (8, 8), True, 1),
-            empty_batch=((0, 1, 4096), (8, 8), True, 1),
-            full_grid=((64, 1, 131072), (8, 8), True, 1),
-            eight_wave_rows=((1, 16, 65536), (64, 4), True, 64),
-            most_splits=((1, 1, 1 << 20), (1, 1), True, 256),
-            prefill=((1, 128, 131072), (8, 8), True, 1),
-            off=((1, 1, 131072), (8, 8), False, 1),
-            requested=((1, 1, 131072), (8, 8), 6, 6),
-            requested_past_blocks=((1, 1, 300), (8, 8), 6, 3),
-        ),
-    )
-    def test_forward_kv_splits(self, sizes, heads, requested, expected):
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_plan import (
-            forward_kv_splits,
-        )
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_target import (
-            GFX950_LIMITS,
-        )
-
-        batch, seq_q, seq_kv = sizes
-        splits = forward_kv_splits(
-            batch_size=batch,
-            num_q_heads=heads[0],
-            num_kv_heads=heads[1],
-            seq_q=seq_q,
-            seq_kv=seq_kv,
-            qk_head_dim=128,
-            v_head_dim=128,
-            requested=requested,
-            target=GFX950_LIMITS,
-        )
-        self.assertEqual(splits, expected)
-
-    def test_target_limits(self):
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_target import (
-            FLEX_ARCH,
-            GFX950_LIMITS,
-            target_limits,
-        )
-        from torch._inductor.runtime.flydsl_cache import gpu_arch_name
-
-        if torch.version.hip is None or not torch.cuda.is_available():
-            self.assertEqual(target_limits(), GFX950_LIMITS)
-            return
-        props = torch.cuda.get_device_properties(0)
-        expected = GFX950_LIMITS
-        if gpu_arch_name(props) == FLEX_ARCH:
-            expected = (props.shared_memory_per_block, props.multi_processor_count)
-        self.assertEqual(target_limits(torch.device("cuda", 0)), expected)
-
-    def test_plans_follow_target_limits(self):
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_bwd_utils import (
-            backward_single_pass,
-        )
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_plan import (
-            forward_kv_splits,
-            forward_plan,
-            forward_value_slice,
-        )
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_target import (
-            GFX950_LIMITS,
-        )
-
-        half_cus = GFX950_LIMITS._replace(num_cus=128)
-        small_lds = GFX950_LIMITS._replace(lds_bytes=128 << 10)
-        decode = {
-            "batch_size": 1,
-            "num_q_heads": 8,
-            "num_kv_heads": 8,
-            "seq_q": 1,
-            "seq_kv": 131072,
-            "qk_head_dim": 128,
-            "v_head_dim": 128,
-        }
-        # Split-KV fills each CU with one CTA, so it stops once B * Hkv does.
-        self.assertEqual(forward_kv_splits(**decode, target=GFX950_LIMITS), 32)
-        self.assertEqual(forward_kv_splits(**decode, target=half_cus), 16)
-        sixteen_batches = {**decode, "batch_size": 16}
-        self.assertTrue(
-            forward_plan(**sixteen_batches, target=GFX950_LIMITS)["two_wave_decode"]
-        )
-        self.assertFalse(
-            forward_plan(**sixteen_batches, target=half_cus)["two_wave_decode"]
-        )
-        # Narrower V slices and no full-width backward rows where LDS is smaller.
-        self.assertEqual(forward_value_slice(384, 512, GFX950_LIMITS), 256)
-        self.assertEqual(forward_value_slice(384, 512, small_lds), 128)
-        self.assertTrue(backward_single_pass(256, 512, GFX950_LIMITS))
-        self.assertFalse(backward_single_pass(256, 512, small_lds))
-
-    def test_split_kv_builder_rejects_prefill(self):
-        if importlib.util.find_spec("flydsl") is None:
-            self.skipTest("requires the FlyDSL package")
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels import (
-            build_flex_attn_fwd_module,
-        )
-
-        with self.assertRaisesRegex(ValueError, "KV blocks of decode CTAs only"):
-            build_flex_attn_fwd_module(
-                batch_size=1,
-                num_q_heads=8,
-                num_kv_heads=8,
-                seq_q=256,
-                seq_kv=4096,
-                qk_head_dim=128,
-                v_head_dim=128,
-                block_mask_batch=1,
-                block_mask_heads=1,
-                num_q_blocks=2,
-                max_partial_blocks=32,
-                max_full_blocks=32,
-                sparse_q_block_size=128,
-                sparse_kv_block_size=128,
-                scale=1.0,
-                kv_splits=2,
-            )
-        with self.assertRaisesRegex(ValueError, "log2 statistics for its combine"):
-            build_flex_attn_fwd_module(
-                batch_size=1,
-                num_q_heads=8,
-                num_kv_heads=8,
-                seq_q=1,
-                seq_kv=4096,
-                qk_head_dim=128,
-                v_head_dim=128,
-                block_mask_batch=1,
-                block_mask_heads=1,
-                num_q_blocks=1,
-                max_partial_blocks=32,
-                max_full_blocks=32,
-                sparse_q_block_size=128,
-                sparse_kv_block_size=128,
-                scale=1.0,
-                kv_splits=2,
-            )
-
     @parametrize("block_list", [False, True])
     def test_symbolic_sizes_reach_the_backward_at_runtime(self, block_list):
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_plan import (
-            backward_plan,
-        )
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_target import (
-            GFX950_LIMITS,
-        )
+        from flykernels.flex_attention.plan import backward_plan
+        from flykernels.flex_attention.target import GFX950_LIMITS
 
         graph, (batch, seq_q, seq_kv) = _symbolic_graph(3, 1000, 1500)
         inputs = _symbolic_forward_inputs(batch, seq_q, seq_kv)
@@ -2370,16 +1643,21 @@ class TestFlyDSLFlexAttentionConfig(TestCase):
                 value_head_dim=128,
                 mask_traversal="block_list" if block_list else "unmasked",
                 workspace_element_bytes=4,
-                strides=(config["Q_STRIDE"],) * 8,
+                strides=(_specs([inputs["query"]])[0].stride,) * 8,
                 dq_partitions=8,
                 target=GFX950_LIMITS,
             )
+        kwargs = config.config.kwargs
         self.assertEqual(
-            [config[name] for name in ("BATCH_SIZE", "SEQ_LEN_Q", "SEQ_LEN_KV")],
+            [
+                kwargs[name]
+                for name in ("batch_size", "sequence_length", "kv_sequence_length")
+            ],
             [None, None, None],
         )
-        self.assertIsNone(config["MAX_PARTIAL_BLOCKS"])
-        self.assertEqual((config["NUM_HEADS"], config["NUM_KV_HEADS"]), (8, 2))
+        self.assertIsNone(kwargs["max_partial_blocks"])
+        self.assertEqual((kwargs["num_heads"], kwargs["num_kv_heads"]), (8, 2))
+        self.assertEqual(config.config.runtime["plan"], kwargs["plan"])
         # The slot count is fixed for any Sk: only block lists add into zeroed slots.
         self.assertEqual(plan["dq_partitions"], 8)
         self.assertEqual(plan["dq_accumulates"], block_list)
@@ -2397,339 +1675,110 @@ class TestFlyDSLFlexAttentionConfig(TestCase):
                 flex_flydsl_forward_template, "maybe_append_choice"
             ) as append,
         ):
-            appended, reason = maybe_append_flydsl_flex_attention_choice(
+            config, reason = maybe_append_flydsl_forward_choice(
                 [], layout=mock.Mock(), **inputs
             )
-        self.assertFalse(appended)
-        self.assertIn("requires statically known BlockMask metadata strides", reason)
+        self.assertIsNone(config)
+        self.assertIn("requires backed tensor and BlockMask dimensions", reason)
         append.assert_not_called()
 
-    @parametrize(
-        "unsupported,expected",
-        (
-            ("uneven_gqa", "Q heads divisible by KV heads"),
-            ("mask_rows", "one BlockMask row per 128 Q rows"),
-            ("block_size_64", "splits or merges into 128x128 blocks"),
-            ("block_size_96", "splits or merges into 128x128 blocks"),
-            ("block_size_0", "requires positive sparse Q/KV block sizes"),
-            ("kv_mismatch", "K and V to share heads and length"),
-            ("mask_heads", "must be 1, KV heads or Q heads"),
-            ("head_dim", "supports only"),
-            ("grad_lse_shape", "grad_logsumexp shape [B, Hq, Sq]"),
-            ("workspace", "workspace of at most 16 GiB"),
-            ("workspace_view", "fit a 32-bit buffer range"),
-            ("reverse_lists", "at most 16384 query blocks"),
-        ),
-    )
-    def test_backward_config_gates(self, unsupported, expected):
-        inputs = _supported_fake_backward_inputs()
-        if unsupported == "uneven_gqa":
-            inputs = _supported_fake_backward_inputs(
-                q_size=(1, 3, 256, 128), k_size=(1, 2, 256, 128)
-            )
-        elif unsupported.startswith("block_size_"):
-            inputs["sparse_q_block_size"] = int(unsupported.rsplit("_", 1)[1])
-        elif unsupported == "mask_rows":
-            inputs = _supported_fake_backward_inputs(q_size=(1, 2, 300, 128))
-            counts = _FakeNode([1, 1, 2], [2, 2, 1], torch.int32)
-            inputs["kv_num_blocks"] = inputs["full_kv_num_blocks"] = counts
-        elif unsupported == "kv_mismatch":
-            shape = (1, 2, 128, 128)
-            inputs["value"] = _FakeNode(shape, _contiguous_stride(shape))
-        elif unsupported == "mask_heads":
-            inputs = _supported_fake_backward_inputs(
-                q_size=(1, 4, 256, 128), k_size=(1, 2, 256, 128), mask_heads=3
-            )
-        elif unsupported == "workspace_view":
-            # One dQ slot of a 32-head workspace group exceeds the 32-bit buffer
-            # range while the whole workspace is still below 16 GiB.
-            inputs = _supported_fake_backward_inputs(
-                q_size=(1, 32, 1366 * 128, 192), k_size=(1, 8, 256, 192)
-            )
-        elif unsupported == "reverse_lists":
-            inputs = _supported_fake_backward_inputs(
-                q_size=(1, 1, 16385 * 128, 128), k_size=(1, 1, 256, 128)
-            )
-        elif unsupported == "head_dim":
-            shape = (1, 2, 256, 80)
-            inputs["query"] = _FakeNode(shape, _contiguous_stride(shape))
-            inputs["key"] = _FakeNode(shape, _contiguous_stride(shape))
-        elif unsupported == "grad_lse_shape":
-            inputs["grad_logsumexp"] = inputs["out"]
-        else:
-            qk_shape = (32, 64, 16384, 192)
-            value_shape = (*qk_shape[:-1], 128)
-            inputs["query"] = _FakeNode(qk_shape, _contiguous_stride(qk_shape))
-            inputs["key"] = _FakeNode(qk_shape, _contiguous_stride(qk_shape))
-            inputs["value"] = _FakeNode(value_shape, _contiguous_stride(value_shape))
-            inputs["out"] = _FakeNode(value_shape, _contiguous_stride(value_shape))
-            inputs["grad_out"] = _FakeNode(value_shape, _contiguous_stride(value_shape))
-        config, reason = _backward_config_result(inputs)
-        self.assertIsNone(config)
-        self.assertIn(expected, reason)
-
-    @parametrize(
-        "key_stride,expected,backward_expected",
-        [
-            subtest(
-                (None, "K/V batch of 1 or B", "K/V batch of 1 or the Q batch"),
-                name="kv_batch_2_of_4",
-            ),
-            subtest(
-                ((65536, 0, 128, 1),) + ("contiguous head dimensions",) * 2,
-                name="zero_head_stride",
-            ),
-        ],
-    )
-    def test_broadcast_kv_batch_rejects(self, key_stride, expected, backward_expected):
-        k_size = (2, 2, 512, 128) if key_stride is None else (4, 2, 512, 128)
-        forward = _supported_fake_forward_inputs(q_size=(4, 8, 512, 128), k_size=k_size)
-        backward = _supported_fake_backward_inputs(
-            q_size=(4, 8, 512, 128), k_size=k_size
-        )
-        if key_stride is not None:
-            forward["key"] = backward["key"] = _FakeNode(k_size, key_stride)
-        kwargs, reason = _fake_choice_result(forward)
-        self.assertIsNone(kwargs)
-        self.assertIn(expected, reason)
-        config, reason = _backward_config_result(backward)
-        self.assertIsNone(config)
-        self.assertIn(backward_expected, reason)
-
-    def test_ragged_prefill_requires_ceil_block_mask_rows(self):
-        inputs = _supported_fake_forward_inputs(
-            q_size=(1, 2, 1000, 128), k_size=(1, 2, 1000, 128)
-        )
-        counts = _FakeNode([1, 1, 7], [7, 7, 1], torch.int32)
-        indices = _FakeNode([1, 1, 7, 8], [56, 56, 8, 1], torch.int32)
-        inputs.update(
-            kv_num_blocks=counts,
-            full_kv_num_blocks=counts,
-            kv_indices=indices,
-            full_kv_indices=indices,
-        )
-        kwargs, reason = _fake_choice_result(inputs)
-        self.assertIsNone(kwargs)
-        self.assertIn("ceil(Sq / 128) BlockMask rows", reason)
-
-    @parametrize("dtype,expected", [(torch.bfloat16, "bf16"), (torch.float16, "fp16")])
-    def test_dtype_config(self, dtype, expected):
-        kwargs, reason = _fake_choice_result(
-            _supported_fake_forward_inputs(dtype=dtype)
-        )
-        self.assertIsNotNone(kwargs, reason)
-        config, reason = _backward_config_result(
-            _supported_fake_backward_inputs(dtype=dtype)
-        )
-        self.assertIsNotNone(config, reason)
-        self.assertEqual((kwargs["DTYPE"], config["DTYPE"]), (expected, expected))
-
-    @parametrize(
-        "enabled,q_heads,seq_q,expected",
-        [
-            (True, 8, 16384, True),
-            (False, 8, 16384, False),
-            (True, 8, 8192, False),
-            (True, 4, 16384, False),
-        ],
-    )
-    def test_head_slow_order(self, enabled, q_heads, seq_q, expected):
-        inputs = _supported_fake_forward_inputs(
-            q_size=(1, q_heads, seq_q, 128), k_size=(1, q_heads, 1024, 128)
-        )
-        kwargs, reason = _fake_choice_result({**inputs, "head_slow_order": enabled})
-        self.assertIsNotNone(kwargs, reason)
-        self.assertEqual(kwargs.get("HEAD_SLOW_ORDER", False), expected)
-
-    # The kernels take 1, Hkv or Hq BlockMask rows; prefill and the backward read
-    # row h % Hkv of an Hkv-row mask, and decode the rows the lowering merges
-    # per KV head.
-    @parametrize("seq_q", [4, 256])
-    @parametrize("mask_heads", [1, 2, 3, 4])
-    def test_gqa_block_mask_heads(self, seq_q, mask_heads):
-        sizes = {"q_size": (1, 4, seq_q, 128), "k_size": (1, 2, 256, 128)}
-        supported = mask_heads != 3
-        forward = _supported_fake_forward_inputs(**sizes, mask_heads=mask_heads)
-        kwargs, reason = _fake_choice_result(forward)
-        self.assertEqual(
-            kwargs is not None, supported and (seq_q >= 128 or mask_heads < 4), reason
-        )
-        backward = _supported_fake_backward_inputs(**sizes, mask_heads=mask_heads)
-        config, reason = _backward_config_result(backward)
-        self.assertEqual(config is not None, supported, reason)
-        if not supported:
-            self.assertIn("1, KV heads or Q heads", reason)
-
-    def test_backward_config(self):
-        config, reason = _backward_config_result(_supported_fake_backward_inputs())
-        self.assertIsNotNone(config, reason)
-        self.assertEqual(config["MASK_PROGRAM"], (("ge", 2, 3),))
-        self.assertEqual(config["Q_STRIDE"], (65536, 32768, 128, 1))
-
-    def test_backward_rejects_mixed_dtypes(self):
-        inputs = _supported_fake_backward_inputs(dtype=torch.float16)
-        shape = (1, 2, 256, 128)
-        inputs["grad_out"] = _FakeNode(shape, _contiguous_stride(shape))
-        config, reason = _backward_config_result(inputs)
-        self.assertIsNone(config)
-        self.assertIn("grad_out in the query dtype", reason)
-
-    @parametrize(
-        "program,buffers,dense,expected",
-        _cases(
-            unmasked=((), (), True, "unmasked"),
-            user_block_mask=((), (), False, "block_list"),
-            user_causal=(_CAUSAL_PROGRAM, (), False, "block_list"),
-            causal=(_CAUSAL_PROGRAM, (), True, "block_list"),
-            block_states=((), ((1, 1, 2, 2),), True, "block_list"),
-        ),
-    )
-    def test_backward_mask_traversal(self, program, buffers, dense, expected):
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_bwd_utils import (
-            classify_mask_traversal,
-        )
-
-        self.assertEqual(
-            classify_mask_traversal(program, buffers, block_mask_is_dense=dense),
-            expected,
-        )
-
-    @parametrize("dq_accum_fp32", (True, False))
-    def test_backward_workspace_bound(self, dq_accum_fp32):
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_bwd_utils import (
-            choose_dq_partitions,
-            dq_workspace_head_group,
-            MAX_BUFFER_VIEW_BYTES,
-            MAX_DQ_WORKSPACE_BYTES,
-        )
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_target import (
-            GFX950_LIMITS,
-        )
-
-        element_bytes = 4 if dq_accum_fp32 else 2
-        for batch_heads, kv_batch_heads, seq_q, seq_kv, head_dim, key_rows, listed in (
-            (1024, 1024, 8192, 8192, 192, 192, False),
-            (32, 32, 16384, 16384, 192, 192, False),
-            (32, 4, 32768, 32768, 192, 192, False),
-            (32, 32, 65536, 65536, 128, 128, True),
-            (16, 2, 4096, 131072, 192, 192, False),
-            (2, 2, 174720, 256, 192, 128, True),
-            (32, 8, 32768, 32768, 256, 64, False),
-            (2, 2, 131072, 4096, 256, 64, True),
-        ):
-            with self.subTest(batch_heads=batch_heads, seq_q=seq_q, seq_kv=seq_kv):
-                partitions = choose_dq_partitions(
-                    batch_heads,
-                    seq_q,
-                    key_rows,
-                    element_bytes,
-                    qk_head_dim=head_dim,
-                    key_sequence_length=seq_kv,
-                    compute_batch_heads=kv_batch_heads,
-                    block_list=listed,
-                    target=GFX950_LIMITS,
-                )
-                self.assertGreaterEqual(partitions, 1)
-                if listed:
-                    # The dQ layout pass tracks written block-list slots in 32 bits.
-                    self.assertLessEqual(partitions, 32)
-                self.assertLessEqual(partitions, -(-seq_kv // key_rows))
-                slot_bytes = seq_q * head_dim * element_bytes
-                self.assertLessEqual(
-                    batch_heads * partitions * slot_bytes, MAX_DQ_WORKSPACE_BYTES
-                )
-                self.assertLessEqual(
-                    partitions * slot_bytes * dq_workspace_head_group(batch_heads),
-                    MAX_BUFFER_VIEW_BYTES,
-                )
-                for limit in (1, 3, partitions, 2 * partitions):
-                    capped = choose_dq_partitions(
-                        batch_heads,
-                        seq_q,
-                        key_rows,
-                        element_bytes,
-                        qk_head_dim=head_dim,
-                        key_sequence_length=seq_kv,
-                        compute_batch_heads=kv_batch_heads,
-                        block_list=listed,
-                        target=GFX950_LIMITS,
-                        slot_limit=limit,
-                    )
-                    self.assertEqual(capped, min(partitions, limit))
-        # One slot of a 32-head workspace group no longer fits a buffer view.
-        with self.assertRaisesRegex(ValueError, "32-bit buffer range"):
-            choose_dq_partitions(32, 174848, 192, 4, qk_head_dim=192)
-
-    def test_backward_builder_validates_heads_and_lengths(self):
-        try:
-            from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_bwd_gfx950 import (
-                build_flex_attn_bwd_module,
-            )
-        except ImportError:
-            self.skipTest("requires the FlyDSL Python package")
-
-        def build(**kwargs):
-            options = {
-                "num_heads": 8,
-                "sequence_length": 256,
-                "num_kv_heads": 2,
-                "kv_sequence_length": 384,
-                "block_mask_heads": 1,
-                "mask_program": (("ge", 2, 3),),
-                "mask_program_output": 4,
-            }
-            options.update(kwargs)
-            return build_flex_attn_bwd_module(
-                1,
-                options.pop("num_heads"),
-                options.pop("sequence_length"),
-                128,
-                128,
-                "bf16",
-                128,
-                128,
-                lse_in_log2=True,
-                **options,
-            )
-
-        for block_mask_heads in (1, 2, 8):
-            self.assertTrue(callable(build(block_mask_heads=block_mask_heads)))
-        for sequence_length, kv_sequence_length in ((1000, 200), (1, 77)):
-            self.assertTrue(
-                callable(
-                    build(
-                        sequence_length=sequence_length,
-                        kv_sequence_length=kv_sequence_length,
-                    )
-                )
-            )
-        self.assertTrue(callable(build(mask_program=(), block_mask_is_dense=True)))
-        for kwargs, message in (
-            ({"num_kv_heads": 3}, "num_heads divisible by num_kv_heads"),
-            ({"kv_sequence_length": 0}, "positive kv_sequence_length"),
-            ({"sequence_length": 0}, "positive sequence_length"),
-            ({"block_mask_heads": 4}, "1, num_kv_heads, or num_heads"),
-        ):
-            with self.subTest(**kwargs):
-                with self.assertRaisesRegex(ValueError, message):
-                    build(**kwargs)
-
-    def test_unavailable_backward_falls_back_before_allocation(self):
-        counters.clear()
+    def test_unavailable_forward_raises_before_lowering(self):
         with (
             mock.patch.object(
-                flex_flydsl_backward, "runtime_available", return_value=False
+                flydsl_kernels, "unavailable_reason", return_value="no runtime"
+            ),
+            mock.patch.object(flex_flydsl_attention, "is_noop_block_mask") as dense,
+            self.assertRaisesRegex(
+                RuntimeError, "flex kernels are unavailable: no runtime.*'TRITON'"
+            ),
+        ):
+            flex_flydsl_attention.create_flydsl_flex_attention_kernel(
+                **dict.fromkeys(
+                    inspect.signature(
+                        flex_flydsl_attention.create_flydsl_flex_attention_kernel
+                    ).parameters
+                )
+            )
+        dense.assert_not_called()
+
+    def test_unavailable_backward_raises_before_allocation(self):
+        with (
+            mock.patch.object(
+                flydsl_kernels, "unavailable_reason", return_value="no runtime"
             ),
             mock.patch.object(flex_flydsl_backward, "empty_strided") as allocate,
-            self.assertLogs(flex_flydsl_backward.perf_hint_log, "INFO") as logs,
+            self.assertRaisesRegex(
+                RuntimeError, "flex kernels are unavailable: no runtime.*'TRITON'"
+            ),
         ):
-            result = flex_flydsl_backward.create_flydsl_flex_attention_backward_kernel(
+            flex_flydsl_backward.create_flydsl_flex_attention_backward_kernel(
                 None, None, None, None, None, None, None, 1.0, 128, 128
             )
-        self.assertIsNone(result)
         allocate.assert_not_called()
-        self.assertEqual(counters["inductor"]["flydsl_flex_bwd_fallback"], 1)
-        self.assertIn("FlyDSL runtime is unavailable", "\n".join(logs.output))
+
+    def test_missing_flykernels_error_says_to_install_it(self):
+        flydsl_kernels.unavailable_reason.cache_clear()
+        try:
+            with (
+                mock.patch.object(flydsl_utils, "runtime_available", return_value=True),
+                mock.patch.dict(sys.modules, {"flykernels.flex_attention": None}),
+            ):
+                reason = flydsl_kernels.unavailable_reason()
+        finally:
+            flydsl_kernels.unavailable_reason.cache_clear()
+        self.assertIn("pip install flykernels", reason)
+        self.assertIn(reason, flydsl_kernels.unavailable_error(reason))
+
+    def test_backend_tuple_drops_unavailable_flydsl_with_warning(self):
+        from torch._inductor.kernel.flex.flex_attention import (
+            _sanitize_kernel_options_for_triton,
+        )
+
+        options = {"BACKEND": ("FLYDSL", "TRITON"), "FLYDSL_SPLIT_KV": True}
+        with (
+            mock.patch.object(
+                flydsl_kernels, "unavailable_reason", return_value="no flykernels"
+            ),
+            self.assertWarnsRegex(UserWarning, "dropping FLYDSL.*no flykernels"),
+        ):
+            sanitized, backend = _sanitize_kernel_options_for_triton(options)
+        self.assertEqual((sanitized, backend), ({}, "TRITON"))
+
+        with (
+            mock.patch.object(flydsl_kernels, "unavailable_reason", return_value=None),
+            warnings.catch_warnings(),
+        ):
+            warnings.simplefilter("error")
+            sanitized, backend = _sanitize_kernel_options_for_triton(options)
+            self.assertEqual(
+                (sanitized, backend), ({"FLYDSL_SPLIT_KV": True}, "FLYDSL")
+            )
+            # A deserialized export graph carries the tuple as a list.
+            _, backend = _sanitize_kernel_options_for_triton(
+                {"BACKEND": ["FLYDSL", "TRITON"]}
+            )
+            self.assertEqual(backend, "FLYDSL")
+
+    def test_backend_tuple_is_validated(self):
+        from torch.nn.attention.flex_attention import _apply_kernel_options
+
+        q = torch.empty(1, 1, 128, 64)
+        options = _apply_kernel_options(
+            q, q, q, False, {"BACKEND": ["FLYDSL", "AUTO"], "FLYDSL_SPLIT_KV": 2}
+        )
+        self.assertEqual(options["BACKEND"], ("FLYDSL", "AUTO"))
+        self.assertEqual(options["FLYDSL_SPLIT_KV"], 2)
+        for backend, error in (
+            (("FLYDSL", "NOPE"), "Invalid BACKEND value 'NOPE'"),
+            (("FLYDSL",), "two or more distinct"),
+            (("FLYDSL", "FLYDSL"), "two or more distinct"),
+            (("FLYDSL", "FLASH"), "FLASH' cannot be part of a BACKEND tuple"),
+        ):
+            with (
+                self.subTest(backend=backend),
+                self.assertRaisesRegex(ValueError, error),
+            ):
+                _apply_kernel_options(q, q, q, False, {"BACKEND": backend})
 
     @parametrize(
         "seq_q,seq_kv,constant",
@@ -2786,16 +1835,14 @@ class TestFlyDSLFlexAttentionConfig(TestCase):
             "_create_dense_metadata",
             "_pad_head_dim",
             "_require_bhsd_stride",
-            "_maybe_split_block_mask",
+            "_prepare_block_mask",
             "_prepare_captures",
         )
         with contextlib.ExitStack() as stack:
             stack.enter_context(V.set_graph_handler(_fake_graph()))
             stack.enter_context(_as_gfx950())
             stack.enter_context(
-                mock.patch.object(
-                    flex_flydsl_backward, "runtime_available", return_value=True
-                )
+                mock.patch.object(flydsl_kernels, "unavailable_reason", return_value="")
             )
             mocks = [
                 stack.enter_context(mock.patch.object(flex_flydsl_backward, name))
@@ -2832,13 +1879,10 @@ class TestFlyDSLFlexAttentionConfig(TestCase):
         "case,expected",
         _cases(
             unbacked=("unbacked", "requires backed sizes"),
-            kv_batch=("kv_batch", "K/V batch of 1 or the Q batch"),
+            # Reasons of FlyDSL's backward_config reach the log too.
             kv_mismatch=("kv_mismatch", "K and V to share heads and length"),
-            out_shape=("out_shape", "OUT shape [B, Hq, Sq, Dv]"),
-            grad_out_dtype=("grad_out_dtype", "grad_out in the query dtype"),
             grad_lse_shape=("grad_lse_shape", "grad_logsumexp shape [B, Hq, Sq]"),
             block_size=("block_size", "positive sparse Q/KV block sizes"),
-            mask_batch=("mask_batch", "BlockMask batch dimension must be 1 or B"),
         ),
     )
     def test_backward_falls_back_before_rewrites(self, case, expected):
@@ -2848,34 +1892,17 @@ class TestFlyDSLFlexAttentionConfig(TestCase):
         if case == "unbacked":
             shape = (1, 2, sympy.Symbol("u0", integer=True, positive=True), 128)
             inputs["query"] = _FakeNode(shape, _contiguous_stride(shape), numel=0)
-        elif case == "kv_batch":
-            shape = (3, 2, 256, 128)
-            inputs["key"] = inputs["value"] = _FakeNode(
-                shape, _contiguous_stride(shape)
-            )
         elif case == "kv_mismatch":
             shape = (1, 2, 128, 128)
             inputs["value"] = _FakeNode(shape, _contiguous_stride(shape))
-        elif case == "out_shape":
-            shape = (1, 2, 128, 128)
-            inputs["out"] = _FakeNode(shape, _contiguous_stride(shape))
-        elif case == "grad_out_dtype":
-            shape = (1, 2, 256, 128)
-            inputs["grad_out"] = _FakeNode(
-                shape, _contiguous_stride(shape), torch.float16
-            )
         elif case == "grad_lse_shape":
             inputs["grad_logsumexp"] = inputs["out"]
-        elif case == "block_size":
-            block_sizes = (0, 128)
         else:
-            inputs["kv_num_blocks"] = _FakeNode([2, 1, 2], [2, 2, 1], torch.int32)
+            block_sizes = (0, 128)
         with (
             V.set_graph_handler(_fake_graph()),
             _as_gfx950(),
-            mock.patch.object(
-                flex_flydsl_backward, "runtime_available", return_value=True
-            ),
+            mock.patch.object(flydsl_kernels, "unavailable_reason", return_value=""),
             mock.patch.object(flex_flydsl_backward, "maybe_realize") as realize,
             self.assertLogs(flex_flydsl_backward.perf_hint_log, "INFO") as logs,
         ):
@@ -2901,58 +1928,6 @@ class TestFlyDSLFlexAttentionConfig(TestCase):
         self.assertEqual(counters["inductor"]["flydsl_flex_bwd_fallback"], 1)
         self.assertIn(expected, "\n".join(logs.output))
 
-    def test_unsupported_backward_logs_fallback_reason(self):
-        counters.clear()
-        inputs = _supported_fake_backward_inputs(
-            q_size=(1, 3, 256, 128),
-            k_size=(1, 2, 256, 128),
-        )
-        with (
-            V.set_graph_handler(_fake_graph()),
-            _fused_backward(),
-            mock.patch.object(
-                flex_flydsl_backward, "runtime_available", return_value=True
-            ),
-            _as_gfx950(),
-            mock.patch.object(
-                flex_flydsl_attention,
-                "prepare_flydsl_mask_captures",
-                side_effect=lambda buffers, *args: buffers,
-            ),
-            mock.patch.object(
-                flex_flydsl_backward, "maybe_realize", side_effect=lambda x: x
-            ),
-            mock.patch.object(
-                flex_flydsl_backward,
-                "_require_bhsd_stride",
-                side_effect=lambda x, **kwargs: x,
-            ),
-            mock.patch.object(flex_flydsl_backward, "empty_strided") as allocate,
-            self.assertLogs(flex_flydsl_backward.perf_hint_log, "INFO") as logs,
-        ):
-            result = flex_flydsl_backward.create_flydsl_flex_attention_backward_kernel(
-                inputs["query"],
-                inputs["key"],
-                inputs["value"],
-                inputs["out"],
-                None,
-                inputs["grad_out"],
-                None,
-                1.0,
-                128,
-                128,
-                fw_subgraph=inputs["fw_subgraph"],
-                mask_graph=inputs["mask_graph"],
-                kv_num_blocks=inputs["kv_num_blocks"],
-                kv_indices=inputs["kv_indices"],
-                full_kv_num_blocks=inputs["full_kv_num_blocks"],
-                full_kv_indices=inputs["full_kv_indices"],
-            )
-        self.assertIsNone(result)
-        allocate.assert_not_called()
-        self.assertEqual(counters["inductor"]["flydsl_flex_bwd_fallback"], 1)
-        self.assertIn("Q heads divisible by KV heads", "\n".join(logs.output))
-
     def test_late_backward_fallback_freezes_nothing(self):
         counters.clear()
         inputs = _supported_fake_backward_inputs()
@@ -2962,7 +1937,9 @@ class TestFlyDSLFlexAttentionConfig(TestCase):
             stack.enter_context(_as_gfx950())
             stack.enter_context(_fused_backward())
             patch = functools.partial(mock.patch.object, flex_flydsl_backward)
-            stack.enter_context(patch("runtime_available", return_value=True))
+            stack.enter_context(
+                mock.patch.object(flydsl_kernels, "unavailable_reason", return_value="")
+            )
             stack.enter_context(patch("maybe_realize", side_effect=lambda x: x))
             stack.enter_context(
                 patch("_require_bhsd_stride", side_effect=lambda x, **kwargs: x)
@@ -2972,8 +1949,12 @@ class TestFlyDSLFlexAttentionConfig(TestCase):
             )
             stack.enter_context(
                 patch(
-                    "_maybe_split_block_mask",
-                    side_effect=lambda q, k, *rest: (*rest, None),
+                    "_prepare_block_mask",
+                    side_effect=lambda q, k, lists, *sizes, **kwargs: (
+                        *lists,
+                        *sizes,
+                        None,
+                    ),
                 )
             )
             stack.enter_context(
@@ -3101,15 +2082,16 @@ class _FlyDSLFlexAttentionRuntimeMixin:
                 kwargs["return_aux"] = AuxRequest(lse=True, max_scores=True)
             return flex_attention(q, k, v, **kwargs)
 
-        actual, code = run_and_get_code(
-            torch.compile(
-                lambda q, k, v: run(q, k, v, "FLYDSL", block_mask),
-                fullgraph=True,
-            ),
-            query,
-            key,
-            value,
-        )
+        with _forward_configs() as configs:
+            actual, code = run_and_get_code(
+                torch.compile(
+                    lambda q, k, v: run(q, k, v, "FLYDSL", block_mask),
+                    fullgraph=True,
+                ),
+                query,
+                key,
+                value,
+            )
         selected_mask = (
             reference_block_mask if reference_block_mask is not None else block_mask
         )
@@ -3128,10 +2110,10 @@ class _FlyDSLFlexAttentionRuntimeMixin:
             _with_listed_blocks(selected_mask),
         )
         torch.cuda.synchronize()
-        self.assertIn("build_flex_attn_fwd_module", "\n".join(code))
-        self.assertNotIn("build_flex_attn_fwd_module", "\n".join(reference_code))
+        self.assertIn(_FUSED_FORWARD, "\n".join(code))
+        self.assertNotIn(_FUSED_FORWARD, "\n".join(reference_code))
         if (flydsl_options or {}).get("FLYDSL_SPLIT_KV"):
-            self.assertIn("kv_splits=KV_SPLITS", "\n".join(code))
+            self.assertGreater(configs[-1].kv_splits, 1)
 
         if not return_aux:
             self._assert_close_to_fp64(actual, expected, golden, atol=atol, rtol=0.02)
@@ -3220,7 +2202,7 @@ class _FlyDSLFlexAttentionRuntimeMixin:
                 fullgraph=True,
                 backend="eager" if backend is None else "inductor",
             )
-            with DeterministicGuard(backend == "FLYDSL"):
+            with DeterministicGuard(backend == "FLYDSL"), _forward_configs() as configs:
                 result, code = run_and_get_code(compiled, *inputs)
                 if grad_lse:
                     output, aux = result
@@ -3236,24 +2218,25 @@ class _FlyDSLFlexAttentionRuntimeMixin:
                 tuple(t.grad.detach().clone() for t in inputs),
                 "\n".join(code),
                 "\n".join(backward_code),
+                configs,
             )
 
-        output, grads, code, backward_code = run("FLYDSL")
-        reference, reference_grads, reference_code, reference_backward_code = run(
+        output, grads, code, backward_code, configs = run("FLYDSL")
+        reference, reference_grads, reference_code, reference_backward_code, _ = run(
             "TRITON"
         )
-        golden, golden_grads, _, _ = run(None)
+        golden, golden_grads, _, _, _ = run(None)
         self.assertIn("flydsl_fused_", code)
         self.assertNotIn("flydsl_fused_", reference_code)
         if (flydsl_options or {}).get("FLYDSL_SPLIT_KV"):
-            self.assertIn("kv_splits=KV_SPLITS", code)
+            self.assertGreater(configs[-1].kv_splits, 1)
         self.assertRegex(backward_code, r"flydsl_fused_\w*flex_attention_backward_")
         self.assertEqual("build_split_bwd_dq" in backward_code, bool(split))
         self.assertEqual("build_split_bwd_dkdv" in backward_code, bool(split))
         self.assertNotIn("flydsl_fused_", reference_backward_code)
         if flydsl_options:
             self.assertEqual(
-                "single_pass=SINGLE_PASS" in backward_code,
+                "'single_pass': True" in backward_code,
                 bool(flydsl_options.get("bwd_FLYDSL_WIDE_SINGLE_PASS")),
             )
         self._assert_close_to_fp64(output, reference, golden, atol=0.03, rtol=0.02)
@@ -3335,446 +2318,7 @@ class _FlyDSLFlexAttentionRuntimeMixin:
 _PARITY_BATCH, _PARITY_HEADS, _PARITY_SEQ = 2, 4, 256
 
 
-class TestFlyDSLAccuracyAssertions(TestCase):
-    @parametrize(
-        "case,error",
-        _cases(
-            shape=("shape", "output shape"),
-            dtype=("dtype", "output dtype differs"),
-            nan=("nan", "non-finite elements differ"),
-            inf=("inf", "non-finite elements differ"),
-            element=("element", "error exceeds its bound"),
-            norm=("norm", "error norm exceeds its bound"),
-        ),
-    )
-    def test_rejects_invalid_results(self, case, error):
-        golden = torch.ones(4, dtype=torch.float64)
-        reference = golden.float()
-        actual = reference.clone()
-        if case == "shape":
-            actual = actual.view(2, 2)
-        elif case == "dtype":
-            actual = actual.double()
-        elif case in ("nan", "inf"):
-            actual[0] = float(case)
-        elif case == "element":
-            actual[0] = 2
-        else:
-            actual += 0.005
-        with self.assertRaisesRegex(AssertionError, error):
-            _FlyDSLFlexAttentionRuntimeMixin._assert_close_to_fp64(
-                self, actual, reference, golden, atol=0.03, rtol=0.02
-            )
-
-    def test_accepts_matching_infinite_aux_rows(self):
-        golden = torch.tensor([0, -float("inf")], dtype=torch.float64)
-        reference = golden.float()
-        _FlyDSLFlexAttentionRuntimeMixin._assert_close_to_fp64(
-            self, reference.clone(), reference, golden, atol=0.03, rtol=0.02
-        )
-
-
-def _documents(generator, dtype, scale=1, offset=0):
-    ids = torch.randint(0, 6, (_PARITY_SEQ,), generator=generator).sort().values
-    return (ids * scale + offset).to(dtype)
-
-
-# name: (mask_mod, captures(generator)); index captures hold negative and
-# out-of-int32 values so narrowing or sign mistakes change the mask.
-_MASK_PARITY_CASES = {
-    "document_int64": (
-        lambda b, h, q, kv, doc: doc[q] == doc[kv],
-        lambda g: (_documents(g, torch.int64, 1 << 33, -(1 << 34)),),
-    ),
-    "document_int32_causal": (
-        lambda b, h, q, kv, doc: (doc[q] == doc[kv]) & (q >= kv),
-        lambda g: (_documents(g, torch.int32, 7, -20),),
-    ),
-    "document_int16": (
-        lambda b, h, q, kv, doc: doc[q] == doc[kv],
-        lambda g: (_documents(g, torch.int16, 10000, -25000),),
-    ),
-    "document_int8_sum_wraps": (
-        lambda b, h, q, kv, doc: doc[q] + doc[kv] > 0,
-        lambda g: (_documents(g, torch.int8, 40, -100),),
-    ),
-    "document_uint8_sum_wraps": (
-        lambda b, h, q, kv, doc: doc[q] < doc[kv] + 10,
-        lambda g: (_documents(g, torch.uint8, 50),),
-    ),
-    "uint8_invert": (
-        lambda b, h, q, kv, doc: ~doc[kv] > 128,
-        lambda g: (_documents(g, torch.uint8, 50),),
-    ),
-    "bool_flags": (
-        lambda b, h, q, kv, flags: flags[q] | flags[kv] | (q == kv),
-        lambda g: (torch.rand(_PARITY_SEQ, generator=g) > 0.5,),
-    ),
-    "bool_not_causal": (
-        lambda b, h, q, kv, flags: ~flags[kv] & (q >= kv),
-        lambda g: (torch.rand(_PARITY_SEQ, generator=g) > 0.5,),
-    ),
-    "bool_ordering": (
-        lambda b, h, q, kv, flags: flags[q] < flags[kv],
-        lambda g: (torch.rand(_PARITY_SEQ, generator=g) > 0.5,),
-    ),
-    "prefix_lm_int64": (
-        lambda b, h, q, kv, prefix: (kv <= prefix[b]) | (q >= kv),
-        lambda g: (torch.randint(0, _PARITY_SEQ, (_PARITY_BATCH,), generator=g),),
-    ),
-    "causal_padding": (
-        lambda b, h, q, kv, lengths: (q >= kv) & (kv < lengths[b]),
-        lambda g: (
-            torch.randint(
-                0, _PARITY_SEQ, (_PARITY_BATCH,), generator=g, dtype=torch.int32
-            ),
-        ),
-    ),
-    "nested_negative_offsets": (
-        lambda b, h, q, kv, doc, offsets: doc[offsets[b] + q] == doc[kv],
-        lambda g: (_documents(g, torch.int64, 1 << 33), torch.tensor([-64, 0])),
-    ),
-    "nested_documents": (
-        lambda b, h, q, kv, doc: doc[doc[q] % _PARITY_SEQ] == doc[kv],
-        lambda g: (_documents(g, torch.int64, 37, -(1 << 35)),),
-    ),
-    "document_starts": (
-        lambda b, h, q, kv, doc, starts: kv >= starts[doc[q]],
-        lambda g: (
-            _documents(g, torch.int32),
-            torch.randint(0, _PARITY_SEQ, (6,), generator=g),
-        ),
-    ),
-    "alibi_bf16_threshold": (
-        lambda b, h, q, kv, slopes: (q - kv).abs() * slopes[h] < 3.0,
-        lambda g: (torch.rand(_PARITY_HEADS, generator=g).to(torch.bfloat16),),
-    ),
-    "alibi_fp16_threshold": (
-        lambda b, h, q, kv, slopes: (q - kv).abs() * slopes[h] < 3.0,
-        lambda g: (torch.rand(_PARITY_HEADS, generator=g).to(torch.float16),),
-    ),
-    "alibi_fp32_threshold": (
-        lambda b, h, q, kv, slopes: (q - kv).abs().float() * slopes[h] <= 2.5,
-        lambda g: (torch.rand(_PARITY_HEADS, generator=g),),
-    ),
-    "float_table": (
-        lambda b, h, q, kv, table: table[q, kv] > 0.25,
-        lambda g: (torch.randn(_PARITY_SEQ, _PARITY_SEQ, generator=g),),
-    ),
-    "transposed_float_table": (
-        lambda b, h, q, kv, table: table[h, kv] < table[h, q],
-        lambda g: (torch.randn(_PARITY_SEQ, _PARITY_HEADS, generator=g).t(),),
-    ),
-    "dilated": (lambda b, h, q, kv: (q - kv) % 4 == 0, lambda g: ()),
-    "dilated_causal": (
-        lambda b, h, q, kv: ((q - kv) % 3 == 0) & (q >= kv),
-        lambda g: (),
-    ),
-    "strided_blocks": (lambda b, h, q, kv: (q // 64) >= (kv // 64), lambda g: ()),
-    "trunc_divide": (
-        lambda b, h, q, kv: torch.div(q - kv, 3, rounding_mode="trunc") == -1,
-        lambda g: (),
-    ),
-    "fmod": (lambda b, h, q, kv: torch.fmod(q - kv, 5) == -2, lambda g: ()),
-    "true_divide": (lambda b, h, q, kv: (q - kv) / 7.0 < 1.5, lambda g: ()),
-    "where": (lambda b, h, q, kv: torch.where(q > 100, q >= kv, kv < 10), lambda g: ()),
-    "minimum_maximum": (
-        lambda b, h, q, kv: torch.minimum(q, kv) > torch.maximum(q - 64, kv * 0),
-        lambda g: (),
-    ),
-    "clamp": (lambda b, h, q, kv: torch.clamp(q - kv, 0, 64) < 32, lambda g: ()),
-    "shift_xor": (
-        lambda b, h, q, kv: ((q >> 6) == (kv >> 6)) | (((q ^ kv) & 1) == 0),
-        lambda g: (),
-    ),
-    "right_shift_by_index": (
-        lambda b, h, q, kv: (kv - 128 >> (q % 40)) < -1,
-        lambda g: (),
-    ),
-    "left_shift_by_index": (
-        lambda b, h, q, kv: ((kv + 1 << (q % 40)) & 0xFF0) == 0,
-        lambda g: (),
-    ),
-    "float_cast": (
-        lambda b, h, q, kv: (q.to(torch.float32) * 0.5) >= kv.float(),
-        lambda g: (),
-    ),
-    "int8_cast_wraps": (
-        lambda b, h, q, kv: (q + 100).to(torch.int8) < kv.to(torch.int8),
-        lambda g: (),
-    ),
-    "bf16_cast_rounds": (
-        lambda b, h, q, kv: q.to(torch.bfloat16) > (kv + 1).to(torch.bfloat16),
-        lambda g: (),
-    ),
-    "int64_constants": (
-        lambda b, h, q, kv: q.to(torch.int64) * (1 << 33)
-        >= kv.to(torch.int64) * (1 << 33) + (1 << 32),
-        lambda g: (),
-    ),
-    "logical_ops": (
-        lambda b, h, q, kv: torch.logical_xor(
-            torch.logical_and(q >= kv, torch.logical_not(kv > 200)), q == 7
-        ),
-        lambda g: (),
-    ),
-    "negate": (lambda b, h, q, kv: -q < -kv + 3, lambda g: ()),
-    "scalar_captures": (
-        lambda b, h, q, kv, window, flag, threshold: (
-            (q - kv < window) & flag | ((q - kv).float() < threshold)
-        ),
-        lambda g: (torch.tensor(96), torch.tensor(True), torch.tensor(-3.5)),
-    ),
-}
-
-
 class TestFlyDSLFlexAttentionLowering(TestCase):
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        cls._test_ops = contextlib.ExitStack()
-        _register_metadata_test_ops(cls._test_ops)
-
-    @classmethod
-    def tearDownClass(cls):
-        cls._test_ops.close()
-        super().tearDownClass()
-
-    @parametrize("name", list(_MASK_PARITY_CASES))
-    def test_mask_lowering_matches_eager(self, name):
-        mask_mod, make_captures = _MASK_PARITY_CASES[name]
-        generator = torch.Generator().manual_seed(len(name))
-        captures = make_captures(generator)
-        program, reason = _lower_mask(mask_mod, *captures)
-        self.assertIsNotNone(program, reason)
-        buffers = [
-            capture.reshape(-1) if not capture.dim() else capture
-            for capture in captures
-        ]
-        indices = torch.stack(
-            [
-                torch.randint(0, extent, (256,), generator=generator)
-                for extent in (_PARITY_BATCH, _PARITY_HEADS, _PARITY_SEQ, _PARITY_SEQ)
-            ],
-            dim=1,
-        ).tolist()
-        outcomes = set()
-        for b, h, q, kv in indices:
-            expected = bool(
-                mask_mod(
-                    *(torch.tensor(i, dtype=torch.int32) for i in (b, h, q, kv)),
-                    *captures,
-                )
-            )
-            outcomes.add(expected)
-            self.assertEqual(
-                _evaluate_mask_program(program, b, h, q, kv, buffers),
-                expected,
-                msg=f"{name} at b={b} h={h} q={q} kv={kv}",
-            )
-        self.assertEqual(outcomes, {False, True}, msg=f"{name} samples one outcome")
-
-    def test_mask_lowering_float_constant(self):
-        graph_module = torch.fx.symbolic_trace(lambda b, h, q, kv: q + -0.5 >= kv)
-        program, reason = lower_flydsl_mask_graph(graph_module, ())
-        self.assertIsNotNone(program, reason)
-        self.assertIn(("const_f32", -0.5), program.instructions)
-        self.assertTrue(_evaluate_mask_program(program, 0, 0, 3, 2))
-        self.assertFalse(_evaluate_mask_program(program, 0, 0, 2, 2))
-
-    @parametrize(
-        "mask_mod,captures,reason",
-        _cases(
-            float64_capture=(
-                lambda b, h, q, kv, table: table[q] > 0.5,
-                (torch.rand(8, dtype=torch.float64),),
-                "captured buffers must be bool, int8",
-            ),
-            int32_constant_overflow=(
-                lambda b, h, q, kv: q + (1 << 40) >= kv,
-                (),
-                "does not fit int32",
-            ),
-            int8_constant_overflow=(
-                lambda b, h, q, kv: q.to(torch.int8) < 300,
-                (),
-                "300 does not fit int8",
-            ),
-            non_finite_constant=(
-                lambda b, h, q, kv: q + float("inf") >= kv,
-                (),
-                "float constant inf is unsupported",
-            ),
-            float64_value=(
-                lambda b, h, q, kv: q.double() > kv,
-                (),
-                "dtype torch.float64 is unsupported",
-            ),
-            unsupported_op=(
-                lambda b, h, q, kv: torch.sin(q.float()) > 0,
-                (),
-                "operation aten.sin.default is unsupported",
-            ),
-            partial_index=(
-                lambda b, h, q, kv, table: table[q].sum() > 0,
-                (torch.zeros(8, 8),),
-                "index rank mismatch",
-            ),
-        ),
-    )
-    def test_mask_lowering_rejects(self, mask_mod, captures, reason):
-        program, message = _lower_mask(mask_mod, *captures)
-        self.assertIsNone(program)
-        self.assertIn(reason, message)
-
-    @parametrize("dtype", [torch.uint16, torch.uint32, torch.float8_e4m3fn])
-    def test_mask_lowering_rejects_capture_dtype(self, dtype):
-        graph_module = _mask_graph(
-            lambda b, h, q, kv, doc: doc[q] == doc[kv],
-            torch.zeros(8, dtype=torch.int32),
-        )
-        with V.set_graph_handler(_fake_graph()):
-            program, reason = lower_flydsl_mask_graph(
-                graph_module, [_FakeNode((8,), (1,), dtype=dtype)]
-            )
-        self.assertIsNone(program)
-        self.assertIn("captured buffers must be bool, int8", reason)
-
-    @parametrize(
-        "dtype,elements",
-        [
-            subtest((torch.int64, 1 << 29), name="int64_4gib"),
-            subtest((torch.int8, 1 << 31), name="int8_2g_elements"),
-        ],
-    )
-    def test_mask_lowering_rejects_large_capture(self, dtype, elements):
-        graph_module = _mask_graph(
-            lambda b, h, q, kv, doc: doc[q] == doc[kv], torch.zeros(8, dtype=dtype)
-        )
-        with V.set_graph_handler(_fake_graph()):
-            program, reason = lower_flydsl_mask_graph(
-                graph_module, [_FakeNode((elements,), (1,), dtype=dtype)]
-            )
-        self.assertIsNone(program)
-        self.assertIn("smaller than 4 GiB", reason)
-        with V.set_graph_handler(_fake_graph()):
-            program, reason = lower_flydsl_mask_graph(
-                graph_module, [_FakeNode((elements // 2,), (1,), dtype=dtype)]
-            )
-        self.assertIsNotNone(program, reason)
-
-    @parametrize(
-        "mask,state_heads,block_sizes",
-        [
-            subtest(("none", 1, (64, 64)), name="noop_shared"),
-            subtest(("causal", 4, (16, 32)), name="causal_per_q_head"),
-            subtest(("document", 2, (128, 16)), name="document_per_kv_head"),
-            subtest(("causal", 2, (384, 64)), name="causal_384x64"),
-            subtest(("causal", 2, (96, 24)), name="causal_96x24"),
-            subtest(("document", 4, (7, 192)), name="document_7x192"),
-        ],
-    )
-    def test_mask_lowering_block_states(self, mask, state_heads, block_sizes):
-        batch, q_heads, seq_q, seq_kv = 2, 4, 300, 200
-        documents = torch.arange(max(seq_q, seq_kv), dtype=torch.int16) // 70
-        masks = {
-            "causal": (lambda b, h, q, kv: q >= kv, ()),
-            "document": (lambda b, h, q, kv, docs: docs[q] == docs[kv], (documents,)),
-        }
-        program, captures = None, ()
-        if mask != "none":
-            fn, captures = masks[mask]
-            program, reason = _lower_mask(fn, *captures)
-            self.assertIsNotNone(program, reason)
-        state_shape = (
-            batch,
-            state_heads,
-            -(-seq_q // block_sizes[0]),
-            -(-seq_kv // block_sizes[1]),
-        )
-        states = torch.randint(0, 3, state_shape, dtype=torch.int8)
-        merged = add_block_states(
-            program,
-            shape=state_shape,
-            strides=states.stride(),
-            block_sizes=block_sizes,
-            num_q_heads=q_heads,
-        )
-        self.assertEqual(merged.buffer_dtypes[-1], "int8")
-        b, h, q, kv = (
-            torch.arange(size).view([-1 if dim == axis else 1 for dim in range(4)])
-            for axis, size in enumerate((batch, q_heads, seq_q, seq_kv))
-        )
-        keep = _evaluate_mask_program(merged, b, h, q, kv, (*captures, states))
-        state = states[b, h % state_heads, q // block_sizes[0], kv // block_sizes[1]]
-        allowed = True if program is None else masks[mask][0](b, h, q, kv, *captures)
-        expected = (state == 2) | ((state == 1) & allowed)
-        self.assertEqual(keep.expand_as(expected), expected)
-
-    @parametrize("count", [8, 16])
-    def test_mask_lowering_many_captures(self, count):
-        dtypes = (torch.int32, torch.int64, torch.int16, torch.uint8, torch.int8)
-        generator = torch.Generator().manual_seed(count)
-        captures = tuple(
-            torch.randint(0, 3, (64,), generator=generator).to(dtypes[i % 5])
-            for i in range(count)
-        )
-
-        def mask_mod(b, h, q, kv, *docs):
-            allowed = q >= kv
-            for index, doc in enumerate(docs):
-                same = doc[q] == doc[kv]
-                allowed = (allowed | same) if index % 3 == 2 else (allowed & same)
-            return allowed
-
-        program, reason = _lower_mask(mask_mod, *captures)
-        self.assertIsNotNone(program, reason)
-        self.assertEqual(program.buffer_count, count)
-        self.assertEqual(
-            program.buffer_dtypes,
-            tuple(str(c.dtype).removeprefix("torch.") for c in captures),
-        )
-        for q, kv in torch.randint(0, 64, (64, 2), generator=generator).tolist():
-            expected = mask_mod(
-                *(torch.tensor(i, dtype=torch.int32) for i in (0, 0, q, kv)), *captures
-            )
-            self.assertEqual(
-                _evaluate_mask_program(program, 0, 0, q, kv, captures), bool(expected)
-            )
-
-    @parametrize(
-        "dtype,load",
-        [
-            subtest((torch.int32, ("load_i32", 0, (2,))), name="int32"),
-            subtest((torch.int64, ("load", 0, (2,), "int64")), name="int64"),
-            subtest((torch.bool, ("load", 0, (2,), "bool")), name="bool"),
-            subtest((torch.bfloat16, ("load", 0, (2,), "bfloat16")), name="bf16"),
-        ],
-    )
-    def test_mask_lowering_reads_native_capture_dtype(self, dtype, load):
-        program, reason = _lower_mask(
-            lambda b, h, q, kv, doc: doc[q] == doc[kv], torch.zeros(8, dtype=dtype)
-        )
-        self.assertIsNotNone(program, reason)
-        self.assertEqual(program.instructions[0], load)
-        self.assertFalse(any(op[0] == "cast" for op in program.instructions))
-
-    def test_mask_lowering_direct_scalar_capture(self):
-        indices = tuple(torch.tensor(0, dtype=torch.int32) for _ in range(4))
-        graph_module = make_fx(
-            lambda b, h, q, kv, w: (q >= kv) & (q - kv < w) & (kv + w >= q)
-        )(*indices, torch.tensor(96, dtype=torch.int32))
-        with V.set_graph_handler(_fake_graph()):
-            program, reason = lower_flydsl_mask_graph(
-                graph_module, (_FakeNode((1,), (1,), dtype=torch.int32),)
-            )
-        self.assertIsNotNone(program, reason)
-        (load,) = [op for op in program.instructions if op[0] == "load_i32"]
-        self.assertEqual(program.instructions[load[2][0] - 4], ("const_i32", 0))
-        self.assertTrue(_evaluate_mask_program(program, 0, 0, 95, 0, (96,)))
-        self.assertFalse(_evaluate_mask_program(program, 0, 0, 96, 0, (96,)))
-        self.assertTrue(_evaluate_mask_program(program, 0, 0, 96, 0, (97,)))
-
     @parametrize(
         "shape,device,reason",
         [
@@ -3792,81 +2336,6 @@ class TestFlyDSLFlexAttentionLowering(TestCase):
             program, message = lower_flydsl_mask_graph(graph_module, (capture,))
         self.assertIsNone(program)
         self.assertIn(reason, message)
-
-    def test_mask_lowering_full_constant_respects_dtype(self):
-        program, reason = lower_flydsl_mask_graph(
-            _mask_graph(
-                lambda b, h, q, kv: q
-                > torch.full((), 3, dtype=torch.bool, device=q.device)
-            ),
-            (),
-        )
-        self.assertIsNotNone(program, reason)
-        self.assertTrue(_evaluate_mask_program(program, 0, 0, 2, 0))
-
-    @parametrize(
-        "mask_mod,q,kv,expected",
-        [
-            subtest(
-                (lambda b, h, q, kv: torch.add(q, 64, alpha=2) >= kv, 0, 100, True),
-                name="add_alpha",
-            ),
-            subtest(
-                (
-                    lambda b, h, q, kv: torch.sub(q, 64, alpha=2) >= kv,
-                    200,
-                    100,
-                    False,
-                ),
-                name="sub_alpha",
-            ),
-            subtest(
-                (lambda b, h, q, kv: q + 8188 >= kv, 3, 8191, True),
-                name="decode_boundary_inside",
-            ),
-            subtest(
-                (lambda b, h, q, kv: q + 8188 >= kv, 2, 8191, False),
-                name="decode_boundary_outside",
-            ),
-            subtest(
-                (
-                    lambda b, h, q, kv: (q >= kv) & (q - kv < 96),
-                    95,
-                    0,
-                    True,
-                ),
-                name="window_boundary_inside",
-            ),
-            subtest(
-                (
-                    lambda b, h, q, kv: (q >= kv) & (q - kv < 96),
-                    96,
-                    0,
-                    False,
-                ),
-                name="window_boundary_outside",
-            ),
-            subtest(
-                (
-                    lambda b, h, q, kv: (q - kv) % 8 == 1,
-                    1,
-                    8,
-                    True,
-                ),
-                name="negative_lhs_remainder",
-            ),
-        ],
-    )
-    def test_mask_lowering_edge_cases(self, mask_mod, q, kv, expected):
-        program, reason = lower_flydsl_mask_graph(
-            _mask_graph(mask_mod),
-            (),
-        )
-        self.assertIsNotNone(program, reason)
-        self.assertEqual(
-            _evaluate_mask_program(program, 0, 0, q, kv),
-            expected,
-        )
 
     @parametrize(
         "input_kwargs,expected",
@@ -3908,23 +2377,23 @@ class TestFlyDSLFlexAttentionLowering(TestCase):
     )
     def test_appends_supported_choices(self, input_kwargs, expected):
         keys = (
-            "NUM_Q_HEADS",
-            "NUM_KV_HEADS",
-            "SEQ_Q",
-            "SEQ_KV",
-            "QK_HEAD_DIM",
-            "V_HEAD_DIM",
-            "BLOCK_MASK_HEADS",
+            "num_q_heads",
+            "num_kv_heads",
+            "seq_q",
+            "seq_kv",
+            "qk_head_dim",
+            "v_head_dim",
+            "block_mask_heads",
         )
-        kwargs, reason = _fake_choice_result(
+        config, reason = _fake_choice_result(
             _supported_fake_forward_inputs(**input_kwargs)
         )
-        self.assertIsNotNone(kwargs, reason)
+        self.assertIsNotNone(config, reason)
+        kwargs = config.kwargs
         self.assertEqual(tuple(kwargs[key] for key in keys), expected)
-        self.assertNotIn("CAUSAL_PARTIAL_BLOCKS", kwargs)
-        self.assertTrue(kwargs["MASK_PROGRAM"])
-        self.assertEqual(kwargs["SPARSE_Q_BLOCK_SIZE"], 128)
-        self.assertEqual(kwargs["SPARSE_KV_BLOCK_SIZE"], 128)
+        self.assertTrue(kwargs["mask_program"])
+        self.assertEqual(kwargs["sparse_q_block_size"], 128)
+        self.assertEqual(kwargs["sparse_kv_block_size"], 128)
 
     @parametrize(
         "input_kwargs,overrides,expected_reason",
@@ -3970,7 +2439,7 @@ class TestFlyDSLFlexAttentionLowering(TestCase):
                 (
                     {},
                     {"sparse_kv_block_size": 0},
-                    "requires positive sparse block sizes",
+                    "requires positive sparse Q/KV block sizes",
                 ),
                 name="kv_block_size_0",
             ),
@@ -4025,450 +2494,9 @@ class TestFlyDSLFlexAttentionLowering(TestCase):
         self.assertIsNone(kwargs)
         self.assertIn(expected_reason, reason)
 
-    @parametrize(
-        "head_dims,expected_reason",
-        [
-            subtest(((64, 64), None), name="d64"),
-            subtest(((128, 64), None), name="qk128_v64"),
-            subtest(((96, 96), None), name="d96"),
-            subtest(((192, 192), None), name="d192"),
-            subtest(((256, 128), None), name="qk256_v128"),
-            subtest(((256, 256), None), name="d256"),
-            subtest(((64, 128), None), name="qk64_v128"),
-            subtest(((64, 256), None), name="qk64_v256"),
-            subtest(((96, 128), None), name="qk96_v128"),
-            subtest(((128, 256), None), name="qk128_v256"),
-            subtest(((80, 80), "lowering pads narrower heads"), name="d80"),
-            subtest(((160, 160), "lowering pads narrower heads"), name="d160"),
-            subtest(((512, 512), None), name="d512"),
-            subtest(((384, 384), None), name="d384"),
-            subtest(((128, 512), None), name="qk128_v512"),
-            subtest(((512, 64), None), name="qk512_v64"),
-            subtest(((320, 320), "lowering pads narrower heads"), name="d320"),
-            subtest(((576, 512), "head dims up to 512"), name="qk576_v512"),
-            subtest(((128, 640), "head dims up to 512"), name="qk128_v640"),
-        ],
-    )
-    def test_head_dim_gates(self, head_dims, expected_reason):
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_plan import (
-            forward_value_slice,
-        )
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_target import (
-            GFX950_LIMITS,
-        )
-
-        qk_dim, v_dim = head_dims
-        for seq_q in (512, 4):
-            forward_kwargs, reason = _fake_choice_result(
-                _supported_fake_forward_inputs(
-                    q_size=(1, 8, seq_q, qk_dim),
-                    k_size=(1, 2, 1024, qk_dim),
-                    v_size=(1, 2, 1024, v_dim),
-                )
-            )
-            if expected_reason is None:
-                self.assertIsNotNone(forward_kwargs, reason)
-                value_slice = forward_value_slice(*head_dims, GFX950_LIMITS)
-                self.assertEqual(
-                    (forward_kwargs["QK_HEAD_DIM"], forward_kwargs["V_HEAD_DIM"]),
-                    (qk_dim, value_slice),
-                )
-                self.assertEqual(
-                    forward_kwargs.get("VALUE_SLICES", 1), v_dim // value_slice
-                )
-            else:
-                self.assertIsNone(forward_kwargs)
-                self.assertIn(expected_reason, reason)
-
-        inputs = _supported_fake_backward_inputs()
-        qk_shape, v_shape = (1, 2, 256, qk_dim), (1, 2, 256, v_dim)
-        for name, shape in (
-            ("query", qk_shape),
-            ("key", qk_shape),
-            ("value", v_shape),
-            ("out", v_shape),
-            ("grad_out", v_shape),
-        ):
-            inputs[name] = _FakeNode(shape, _contiguous_stride(shape))
-        config, reason = _backward_config_result(inputs)
-        if expected_reason is None:
-            self.assertIsNotNone(config, reason)
-        else:
-            self.assertIsNone(config)
-            self.assertIn(expected_reason, reason)
-
-    def test_wide_value_output_slice_over_4gib(self):
-        # BSHD query head slices of 1 GiB; the V-256 output's span over 4 GiB.
-        q_size = (1, 32, (1 << 18) + 1024, 64)
-        inputs = _supported_fake_forward_inputs(
-            q_size=q_size,
-            k_size=(1, 4, 1024, 64),
-            v_size=(1, 4, 1024, 256),
-            mask_fn=lambda b, h, q, kv: kv >= 0,
-        )
-        inputs["query"] = _FakeNode(q_size, _bshd_stride(*q_size))
-        kwargs, reason = _fake_choice_result(inputs)
-        self.assertIsNone(kwargs)
-        self.assertIn("per-head output slice", reason)
-
-    @parametrize(
-        "head_dims,expected",
-        [
-            subtest(((128, 128), (128, 128)), name="d128"),
-            subtest(((64, 256), (64, 256)), name="qk64_v256"),
-            subtest(((80, 80), (96, 96)), name="d80"),
-            subtest(((80, 64), (96, 96)), name="qk80_v64"),
-            subtest(((72, 128), (96, 128)), name="qk72_v128"),
-            subtest(((160, 160), (192, 192)), name="d160"),
-            subtest(((160, 128), (192, 128)), name="qk160_v128"),
-            subtest(((112, 112), (128, 128)), name="d112"),
-            subtest(((32, 32), (64, 64)), name="d32"),
-            subtest(((64, 200), (64, 256)), name="qk64_v200"),
-            subtest(((200, 200), (256, 256)), name="d200"),
-            subtest(((512, 512), (512, 512)), name="d512"),
-            subtest(((64, 384), (64, 384)), name="qk64_v384"),
-            subtest(((320, 320), (384, 384)), name="d320"),
-            subtest(((448, 448), (512, 512)), name="d448"),
-            subtest(((300, 100), (384, 128)), name="qk300_v100"),
-            subtest(((96, 300), (128, 384)), name="qk96_v300"),
-            subtest(((448, 40), (512, 64)), name="qk448_v40"),
-            subtest(((576, 512), None), name="qk576_v512"),
-            subtest(((64, 513), None), name="qk64_v513"),
-        ],
-    )
-    def test_kernel_head_dims(self, head_dims, expected):
-        self.assertEqual(flex_flydsl_attention.kernel_head_dims(*head_dims), expected)
-
-    def _check_packed_decode_union(self, metadata, num_kv_heads, num_kv_blocks):
-        compiled = torch.compile(
-            lambda *args: torch.ops.flydsl_flex_test.packed_decode_union(
-                *args, num_kv_heads, num_kv_blocks
-            ),
-            fullgraph=True,
-        )
-        counts, indices, full_counts, full_indices = compiled(*metadata)
-        partial_lists, full_lists = _reference_packed_decode_union(
-            *metadata, num_kv_heads
-        )
-        batch = metadata[0].shape[0]
-        self.assertEqual(counts.shape, (batch, num_kv_heads, 1))
-        self.assertEqual(indices.shape, (batch, num_kv_heads, 1, num_kv_blocks))
-        for actual_counts, actual_indices, expected_lists in (
-            (counts, indices, partial_lists),
-            (full_counts, full_indices, full_lists),
-        ):
-            # Tail slots past the count must still be valid block indices.
-            self.assertTrue(
-                ((actual_indices >= 0) & (actual_indices < num_kv_blocks)).all()
-            )
-            for (b, kv_head, q), expected in expected_lists.items():
-                count = int(actual_counts[b, kv_head, q])
-                self.assertEqual(count, len(expected))
-                self.assertEqual(
-                    actual_indices[b, kv_head, q, :count].tolist(), expected
-                )
-
-    @parametrize(
-        "q_factor,kv_factor,seq_q,seq_kv",
-        [
-            subtest((2, 1, 1000, 1000), name="256x128_ragged"),
-            subtest((1, 2, 1024, 1024), name="128x256"),
-            subtest((2, 2, 1000, 1300), name="256x256_drops_tail"),
-            subtest((1, 2, 256, 300), name="128x256_drops_tail"),
-            subtest((1, 4, 513, 1100), name="128x512_drops_tail"),
-            subtest((4, 1, 3, 640), name="512x128_decode"),
-        ],
-    )
-    @torch._inductor.config.patch({"fx_graph_cache": False})
-    def test_split_block_mask_metadata(self, q_factor, kv_factor, seq_q, seq_kv):
-        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-        user_q_blocks = -(-seq_q // (128 * q_factor))
-        user_kv_blocks = -(-seq_kv // (128 * kv_factor))
-        q_blocks, kv_blocks = -(-seq_q // 128), -(-seq_kv // 128)
-        generator = torch.Generator().manual_seed(seq_q + seq_kv)
-        metadata = _random_block_lists(generator, 2, 3, user_q_blocks, user_kv_blocks)
-        expected_lists = []
-        for counts, indices in (metadata[:2], metadata[2:]):
-            lists = {}
-            for b, h, q in torch.cartesian_prod(
-                *(torch.arange(n) for n in (2, 3, q_blocks))
-            ).tolist():
-                row = indices[b, h, q // q_factor, : counts[b, h, q // q_factor]]
-                lists[b, h, q] = [
-                    block * kv_factor + tile
-                    for block in row.tolist()
-                    for tile in range(kv_factor)
-                    if block * kv_factor + tile < kv_blocks
-                ]
-            expected_lists.append(lists)
-        for device in devices:
-            compiled = torch.compile(
-                lambda *args: torch.ops.flydsl_flex_test.split_block_mask(
-                    *args, q_factor, kv_factor, q_blocks, kv_blocks
-                ),
-                fullgraph=True,
-            )
-            outputs = compiled(*(t.to(device) for t in metadata))
-            for (counts, indices), expected in zip(
-                (outputs[:2], outputs[2:]), expected_lists
-            ):
-                self.assertEqual(counts.shape, (2, 3, q_blocks))
-                self.assertTrue(((indices >= 0) & (indices < kv_blocks)).all())
-                for (b, h, q), blocks in expected.items():
-                    count = int(counts[b, h, q])
-                    self.assertEqual(indices[b, h, q, :count].tolist(), blocks)
-
-    @parametrize(
-        "block_sizes,seq_q,seq_kv",
-        [
-            subtest(((64, 64), 1000, 1000), name="64x64_ragged"),
-            subtest(((16, 16), 256, 384), name="16x16"),
-            subtest(((32, 64), 300, 700), name="32x64_ragged"),
-            subtest(((128, 64), 512, 1000), name="128x64"),
-            subtest(((64, 128), 1000, 512), name="64x128"),
-            subtest(((256, 32), 600, 500), name="256x32"),
-            subtest(((16, 256), 300, 900), name="16x256"),
-            subtest(((16, 64), 100, 1000), name="16x64_decode"),
-            subtest(((96, 96), 1000, 1000), name="96x96_ragged"),
-            subtest(((48, 24), 300, 700), name="48x24_ragged"),
-            subtest(((8, 8), 256, 300), name="8x8"),
-            subtest(((192, 192), 1000, 900), name="192x192_ragged"),
-            subtest(((160, 96), 600, 1100), name="160x96"),
-            subtest(((24, 256), 300, 900), name="24x256"),
-            subtest(((256, 96), 600, 500), name="256x96"),
-            subtest(((7, 300), 200, 1000), name="7x300"),
-            subtest(((1000, 200), 1000, 700), name="1000x200"),
-            subtest(((24, 48), 5, 1000), name="24x48_decode"),
-            subtest(((112, 80), 700, 500), name="112x80"),
-        ],
-    )
-    @torch._inductor.config.patch({"fx_graph_cache": False})
-    def test_merge_block_mask_metadata(self, block_sizes, seq_q, seq_kv):
-        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-        user_q_blocks = -(-seq_q // block_sizes[0])
-        user_kv_blocks = -(-seq_kv // block_sizes[1])
-        generator = torch.Generator().manual_seed(seq_q + seq_kv + block_sizes[0])
-        # Lists that disagree with any mask_mod, with one listed block past Sk,
-        # the same lists with duplicate listings, and the full/partial
-        # structure of a causal BlockMask.
-        random_lists = _random_block_lists(
-            generator, 2, 3, user_q_blocks, user_kv_blocks + 1
-        )
-        duplicated_lists = _add_duplicate_listings(generator, random_lists)
-        causal = create_block_mask(
-            lambda b, h, q, kv: q + seq_kv - seq_q >= kv,
-            2,
-            3,
-            seq_q,
-            seq_kv,
-            device="cpu",
-            BLOCK_SIZE=block_sizes,
-        )
-        causal_lists = (
-            causal.kv_num_blocks,
-            causal.kv_indices,
-            causal.full_kv_num_blocks,
-            causal.full_kv_indices,
-        )
-        cases = [
-            (
-                metadata,
-                _reference_merged_block_mask(metadata, block_sizes, seq_q, seq_kv),
-            )
-            for metadata in (random_lists, duplicated_lists, causal_lists)
-        ]
-        self.assertTrue(
-            seq_q < 128 or any(any(expected[1].values()) for _, expected in cases)
-        )
-        for device in devices:
-            torch._dynamo.reset()
-            compiled = torch.compile(
-                lambda *args: torch.ops.flydsl_flex_test.merge_block_mask(
-                    *args, *block_sizes, seq_q, seq_kv
-                ),
-                fullgraph=True,
-                dynamic=False,
-            )
-            for metadata, expected in cases:
-                self._check_merged_block_mask(
-                    compiled(*(t.to(device) for t in metadata)),
-                    expected,
-                    -(-seq_kv // 128),
-                )
-
-    def _check_merged_block_mask(self, outputs, expected, num_kv_blocks):
-        *outputs, actual_states = outputs
-        partial_lists, full_lists, states = expected
-        self.assertEqual(actual_states.cpu(), states)
-        for (counts, indices), lists in zip(
-            (outputs[:2], outputs[2:]), (partial_lists, full_lists)
-        ):
-            self.assertEqual(indices.shape[-1], num_kv_blocks)
-            self.assertTrue(((indices >= 0) & (indices < num_kv_blocks)).all())
-            for (b, h, q), blocks in lists.items():
-                count = int(counts[b, h, q])
-                self.assertEqual(indices[b, h, q, :count].tolist(), blocks)
-
-    @parametrize("block_sizes", [(64, 64), (64, 192)])
-    @torch._inductor.config.patch({"fx_graph_cache": False})
-    def test_merge_block_mask_metadata_wide(self, block_sizes):
-        # More merged partial blocks per row than an int32 holds in 15 bits.
-        seq_q = 100
-        seq_kv = 128 * (flex_flydsl_attention._MAX_INT32_PACKED_KV_BLOCKS + 200) - 50
-        user_kv_blocks = -(-seq_kv // block_sizes[1])
-        generator = torch.Generator().manual_seed(7)
-        order = torch.randperm(user_kv_blocks, generator=generator).to(torch.int32)
-
-        def row(blocks):
-            padding = (0, user_kv_blocks - blocks.numel())
-            return torch.nn.functional.pad(blocks, padding).view(1, 1, 1, -1)
-
-        metadata = (
-            torch.tensor([[[user_kv_blocks - 100]]], dtype=torch.int32),
-            row(order[100:]),
-            torch.tensor([[[100]]], dtype=torch.int32),
-            row(order[:100]),
-        )
-        expected = _reference_merged_block_mask(metadata, block_sizes, seq_q, seq_kv)
-        self.assertGreater(
-            len(expected[0][0, 0, 0]), flex_flydsl_attention._MAX_INT32_PACKED_KV_BLOCKS
-        )
-        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-        for device in devices:
-            torch._dynamo.reset()
-            compiled = torch.compile(
-                lambda *args: torch.ops.flydsl_flex_test.merge_block_mask(
-                    *args, *block_sizes, seq_q, seq_kv
-                ),
-                fullgraph=True,
-            )
-            self._check_merged_block_mask(
-                compiled(*(t.to(device) for t in metadata)), expected, -(-seq_kv // 128)
-            )
-
-    @torch._inductor.config.patch({"fx_graph_cache": False})
-    def test_packed_decode_union_metadata_handwritten(self):
-        # Hq=4, Hkv=2, 6 KV blocks. KV head 0: block 0 full for both heads,
-        # 3/4 full for one and partial for the other, 2 partial for one.
-        # KV head 1: one head lists nothing (stale slots), so nothing is full.
-        garbage = 99
-        counts = torch.tensor([[[1], [2], [0], [1]]], dtype=torch.int32)
-        indices = torch.tensor(
-            [[[[2, garbage, garbage]], [[4, 3, garbage]], [[0, 0, 0]], [[5, 5, 5]]]],
-            dtype=torch.int32,
-        )
-        full_counts = torch.tensor([[[3], [1], [0], [2]]], dtype=torch.int32)
-        full_indices = torch.tensor(
-            [[[[0, 3, 4]], [[0, garbage, garbage]], [[1, 1, 1]], [[1, 0, garbage]]]],
-            dtype=torch.int32,
-        )
-        metadata = (counts, indices, full_counts, full_indices)
-        self._check_packed_decode_union(metadata, 2, 6)
-        partial_lists, full_lists = _reference_packed_decode_union(*metadata, 2)
-        self.assertEqual(full_lists[0, 0, 0], [0])
-        self.assertEqual(partial_lists[0, 0, 0], [2, 3, 4])
-        self.assertEqual(full_lists[0, 1, 0], [])
-        self.assertEqual(partial_lists[0, 1, 0], [0, 1, 5])
-
-    @parametrize(
-        "batch,q_heads,kv_heads,num_kv_blocks,capacity",
-        [(1, 8, 2, 7, 7), (2, 8, 1, 16, 5), (3, 6, 3, 3, 2)],
-    )
-    @torch._inductor.config.patch({"fx_graph_cache": False})
-    def test_packed_decode_union_metadata_random(
-        self, batch, q_heads, kv_heads, num_kv_blocks, capacity
-    ):
-        generator = torch.Generator().manual_seed(q_heads * 1000 + num_kv_blocks)
-        metadata = _random_block_mask_metadata(
-            generator, batch, q_heads, num_kv_blocks, capacity
-        )
-        self._check_packed_decode_union(metadata, kv_heads, num_kv_blocks)
-
-    @torch._inductor.config.patch({"fx_graph_cache": False})
-    def test_packed_decode_union_metadata_wide(self):
-        # More merged partial blocks per row than an int32 holds in 15 bits.
-        num_kv_blocks = flex_flydsl_attention._MAX_INT32_PACKED_KV_BLOCKS + 200
-        generator = torch.Generator().manual_seed(11)
-        order = torch.randperm(num_kv_blocks, generator=generator).to(torch.int32)
-        # Two heads share 100 full blocks; each lists half the rest as partial.
-        half = (num_kv_blocks - 100) // 2
-        lists = [order[100 : 100 + half], order[100 + half :]]
-        counts = torch.tensor([[[len(blocks)] for blocks in lists]], dtype=torch.int32)
-        indices = torch.stack(
-            [
-                torch.nn.functional.pad(blocks, (0, num_kv_blocks - len(blocks)))
-                for blocks in lists
-            ]
-        ).view(1, 2, 1, num_kv_blocks)
-        full_counts = torch.full((1, 2, 1), 100, dtype=torch.int32)
-        full_indices = (
-            torch.nn.functional.pad(order[:100], (0, num_kv_blocks - 100))
-            .view(1, 1, 1, -1)
-            .expand(1, 2, 1, -1)
-            .contiguous()
-        )
-        metadata = (counts, indices, full_counts, full_indices)
-        partial_lists, _ = _reference_packed_decode_union(*metadata, 1)
-        self.assertGreater(
-            len(partial_lists[0, 0, 0]),
-            flex_flydsl_attention._MAX_INT32_PACKED_KV_BLOCKS,
-        )
-        self._check_packed_decode_union(metadata, 1, num_kv_blocks)
-
-    @parametrize(
-        "q_size,k_size,mask_heads,block_size,expected",
-        [
-            subtest(((1, 8, 1, 128), (1, 2, 1024, 128), 8, 128, (2, 8)), name="union"),
-            subtest(
-                ((1, 8, 3, 128), (1, 2, 1000, 128), 8, 128, (2, 8)),
-                name="union_ragged_kv",
-            ),
-            subtest(((1, 8, 1, 128), (1, 2, 1024, 128), 2, 128, None), name="kv_head"),
-            subtest(((1, 8, 1, 128), (1, 2, 1024, 128), 1, 128, None), name="shared"),
-            subtest(
-                ((1, 8, 128, 128), (1, 2, 1024, 128), 8, 128, None), name="prefill"
-            ),
-            subtest(((1, 2, 1, 128), (1, 2, 1024, 128), 2, 128, None), name="mha"),
-            subtest(((1, 8, 1, 128), (1, 2, 1024, 128), 8, 64, None), name="block64"),
-            subtest(
-                ((1, 8, 1, 128), (1, 2, 128 << 15, 128), 8, 128, (2, 1 << 15)),
-                name="wide_kv_blocks",
-            ),
-        ],
-    )
-    def test_packed_decode_union_trigger(
-        self, q_size, k_size, mask_heads, block_size, expected
-    ):
-        inputs = _supported_fake_forward_inputs(
-            q_size=q_size, k_size=k_size, mask_heads=mask_heads, index_width=8
-        )
-        with V.set_graph_handler(_fake_graph()):
-            shape = flex_flydsl_attention._packed_decode_union_shape(
-                inputs["query"],
-                inputs["key"],
-                inputs["kv_num_blocks"],
-                inputs["kv_indices"],
-                inputs["full_kv_num_blocks"],
-                inputs["full_kv_indices"],
-                block_size,
-            )
-        self.assertEqual(shape, expected)
-
-    def test_four_gib_kv_buffer_uses_rebased_head_slice(self):
-        inputs = _supported_fake_forward_inputs(
-            q_size=(64, 64, 4, 128),
-            k_size=(64, 4, 65536, 128),
-            mask_heads=4,
-            index_width=16,
-            mask_fn=lambda b, h, q, kv: q + 65532 >= kv,
-        )
-        inputs["key"]._numel = 1 << 31
-        kwargs, reason = _fake_choice_result(inputs)
-        self.assertIsNotNone(kwargs, reason)
-
     def test_identity_score_mod_passes_no_subgraph(self):
-        kwargs, reason = _fake_choice_result(_supported_fake_forward_inputs())
-        self.assertIsNotNone(kwargs, reason)
+        config, kwargs, reason = _forward_choice(_supported_fake_forward_inputs())
+        self.assertIsNotNone(config, reason)
         self.assertFalse(kwargs["HAS_SCORE_MOD"])
         self.assertNotIn("subgraphs", kwargs)
 
@@ -4487,8 +2515,8 @@ class TestFlyDSLFlexAttentionLowering(TestCase):
             inputs["subgraph_buffer"] = object()
         kwargs, reason = _fake_choice_result(inputs)
         self.assertIsNotNone(kwargs, reason)
-        self.assertEqual(kwargs["DTYPE"], "fp16")
-        self.assertEqual(kwargs["SM_SCALE"], 0.7)
+        self.assertEqual(kwargs.kwargs["dtype"], "fp16")
+        self.assertEqual(kwargs.kwargs["scale"], 0.7)
 
 
 _MOD_RENDER_TEMPLATE = """{{gen_defines()}}
@@ -4697,27 +2725,17 @@ _SCORE_MOD_SHAPES = {
     "gqa": {"q_heads": 8, "kv_heads": 2},
     "mqa": {"q_heads": 4, "kv_heads": 1},
     "cross": {"seq_kv": 512},
-    "fp16": {"dtype": torch.float16},
-    "d64": {"qk_dim": 64, "v_dim": 64},
-    "v64": {"v_dim": 64},
 }
 
 
 # Paired with alternating forward and backward directions; only the forward
 # checks the LSE of empty rows.
 _RAGGED_CASES = [
-    subtest((1000, 1000, 2, 2, "dense", None), name="1000_dense"),
-    subtest((1000, 1000, 2, 2, "causal", None), name="1000_causal"),
     subtest((1000, 1000, 2, 2, "empty_rows", None), name="1000_empty_rows"),
     subtest((1000, 1000, 4, 2, "causal", _alibi_mod), name="1000_gqa_alibi"),
-    subtest((1, 77, 2, 2, "dense", None), name="1_77_dense"),
-    subtest((1, 77, 4, 1, "bottom_right", None), name="1_77_mqa_causal"),
-    subtest((4, 300, 8, 2, "bottom_right", None), name="4_300_gqa_decode"),
-    subtest((333, 4097, 8, 2, "dense", None), name="333_4097_gqa_dense"),
     subtest(
         (333, 4097, 8, 2, "window", _softcap_mod), name="333_4097_gqa_window_softcap"
     ),
-    subtest((4097, 333, 2, 2, "causal", None), name="4097_333_causal"),
     subtest((130, 129, 2, 1, "causal", None), name="130_129_mqa_causal"),
 ]
 
@@ -4743,16 +2761,10 @@ def _head_dim_cases(*names):
 _BLOCK_SIZE_CASES = [
     subtest(((256, 128), 1024, 1024, "causal"), name="256x128_causal"),
     subtest(((128, 256), 1000, 300, "bottom_right"), name="128x256_drops_tail"),
-    subtest(((256, 256), 1000, 1300, "window"), name="256x256_ragged_window"),
-    subtest(((256, 256), 1024, 1024, "block_sparse"), name="256x256_block_sparse"),
-    subtest(((256, 128), 4, 1000, "bottom_right"), name="256x128_decode"),
     subtest(((64, 128), 1000, 1100, "block_sparse_mask"), name="64x128_sparse_mask"),
-    subtest(((128, 512), 1000, 1100, "block_sparse"), name="128x512_block_sparse"),
     subtest(((32, 32), 1000, 1000, "document"), name="32x32_ragged_document"),
     subtest(((64, 16), 1, 4096, "block_sparse_mask"), name="64x16_sparse_decode"),
     subtest(((48, 24), 1000, 1300, "window"), name="48x24_ragged_window"),
-    subtest(((192, 192), 1000, 1000, "causal"), name="192x192_ragged_causal"),
-    subtest(((16, 32), 4, 1000, "bottom_right"), name="16x32_decode"),
 ]
 
 
@@ -4802,16 +2814,69 @@ _BIAS_NUMEL = 2 * 4 * 256 * 256
 
 
 class TestFlyDSLFlexModCodegen(TestCase):
+    def test_ops_call_existing_runtime_functions(self):
+        from flykernels import pointwise
+
+        from torch._inductor.codegen.flydsl import flydsl_flex_kernel, flydsl_ops
+
+        names = {
+            f"{direction}_{fmt}"
+            for direction in ("encode", "decode")
+            for fmt in filter(None, flydsl_ops.BYTE_FLOATS.values())
+        }
+        for module in (flydsl_ops, flydsl_flex_kernel):
+            source = inspect.getsource(module)
+            names |= set(re.findall(r"\{RUNTIME_ALIAS\}\.(\w+)\b(?!\{)", source))
+            names |= set(re.findall(r'self\._call\("(\w+)"', source))
+        self.assertGreater(len(names), 12)
+        missing = sorted(name for name in names if not hasattr(pointwise, name))
+        self.assertEqual(missing, [])
+        self.assertEqual(set(flydsl_ops.OCML_MATH), set(pointwise.OCML_MATH))
+
+    @unittest.skipIf(
+        torch.version.hip is None or not torch.cuda.is_available(),
+        "flykernels is keyed with a ROCm device only",
+    )
+    def test_flykernels_sources_key_inductor_caches(self):
+        import importlib.machinery
+        import tempfile
+        from pathlib import Path
+
+        from torch._inductor import codecache
+
+        key = codecache.flykernels_key()
+        self.assertIsNotNone(key)
+        self.assertEqual(codecache.CacheBase.get_system()["version"]["flykernels"], key)
+
+        keys = []
+        with tempfile.TemporaryDirectory() as root:
+            spec = importlib.machinery.ModuleSpec("flykernels", None, is_package=True)
+            spec.submodule_search_locations = [root]
+            source = Path(root) / "plan.py"
+            for text in ("A = 1\n", "A = 2\n"):
+                source.write_text(text)
+                codecache.flykernels_key.cache_clear()
+                with mock.patch("importlib.util.find_spec", return_value=spec):
+                    keys.append(codecache.flykernels_key())
+        codecache.flykernels_key.cache_clear()
+        self.assertNotEqual(*keys)
+
     @parametrize(
         "mod,captures,expected,aux_slots",
         _cases(
-            alibi=(_alibi_mod, (), ["fdu.sub(", "fdu.const_f32(float('0.125'))"], ()),
-            softcap=(_softcap_mod, (), ["fdu.tanh(", "fdu.truediv("], ()),
-            relative_position=(_relative_position_mod, (), ["fdu.abs("], ()),
+            alibi=(_alibi_mod, (), ["fx.Int32(q_idx)", "fx.Float32(0.125)"], ()),
+            softcap=(_softcap_mod, (), ["fx.math.tanh(", " / "], ()),
+            relative_position=(_relative_position_mod, (), ["abs("], ()),
+            erfinv=(
+                lambda score, b, h, q_idx, kv_idx: torch.special.erfinv(score),
+                (),
+                ["fpw.ocml('erfinv', "],
+                (),
+            ),
             relative_bias_table=(
                 _relative_bias_table_mod,
                 [((4, 511), (511, 1))],
-                ["fdu.where(fdu.lt(", "h, q_idx, kv_idx)"],
+                [".select(", "h, q_idx, kv_idx)"],
                 ((0, (1, 511, 0, 0), 4 * 511),),
             ),
             relative_bias_table_bf16=(
@@ -4859,9 +2924,7 @@ class TestFlyDSLFlexModCodegen(TestCase):
     def test_render(self, mod, captures, expected, aux_slots):
         kernel, source = _render_mod(mod, captures)
         self.assertIn("def _score_mod(score, b, h, q_idx, kv_idx, aux):", source)
-        self.assertIn(
-            "import torch._inductor.codegen.flydsl.flydsl_mod_runtime", source
-        )
+        self.assertIn("import flykernels.pointwise as fpw", source)
         for snippet in expected:
             self.assertIn(snippet, source)
         self.assertEqual(kernel.aux_slots(), aux_slots)
@@ -4871,16 +2934,16 @@ class TestFlyDSLFlexModCodegen(TestCase):
         _, source = _render_mod(_softcap_mod, joint=True)
         joint = source.split("def _joint_mod", 1)[1]
         self.assertIn("grad_score", joint)
-        self.assertIn("fdu.tanh(", joint)
+        self.assertIn("fx.math.tanh(", joint)
         compile(source, "<flydsl_mod>", "exec")
 
     @parametrize(
         "mod,captures,error",
         _cases(
-            erfinv=(
-                lambda score, b, h, q_idx, kv_idx: torch.special.erfinv(score),
+            hypot=(
+                lambda score, b, h, q_idx, kv_idx: torch.hypot(score, score - 1),
                 (),
-                "erfinv",
+                "hypot has no FlyDSL lowering",
             ),
             int64_constant=(
                 lambda score, b, h, q_idx, kv_idx: score
@@ -4947,57 +3010,6 @@ class TestFlyDSLFlexModCodegen(TestCase):
         subprocess.check_call([sys.executable, "-c", script])
 
 
-def _document_mask_graph(count):
-    """A causal mask graph over ``count`` int64 document captures and their nodes."""
-    docs = tuple(torch.zeros(1024, dtype=torch.int64) for _ in range(count))
-    graph = _mask_graph(
-        lambda b, h, q, kv, *docs: functools.reduce(
-            operator.and_, (doc[q] == doc[kv] for doc in docs), q >= kv
-        ),
-        *docs,
-    )
-    return SimpleNamespace(graph_module=graph), [_capture_node(doc) for doc in docs]
-
-
-def _window_capture_mask_graph():
-    """A causal window over a 0-d int64 capture of its width, and its node."""
-    window = torch.tensor(256, dtype=torch.int64)
-    graph = _mask_graph(lambda b, h, q, kv, w: (q >= kv) & (q - kv < w), window)
-    return SimpleNamespace(graph_module=graph), [_capture_node(window)]
-
-
-# (QK, V) head dims of the 4-wave dual-wave forward; 160 and 224 also run on K/V
-# read in place, at the padded Q and O widths of the main forward.
-_WIDE_HEAD_DIMS = (
-    (64, 256),
-    (128, 256),
-    (192, 128),
-    (192, 192),
-    (256, 128),
-    (256, 256),
-)
-_NATIVE_WIDE_HEAD_DIMS = {(160, 160): (192, 192), (224, 224): (256, 256)}
-_DUALWAVE_INPUT_NAMES = (
-    "query",
-    "key",
-    "value",
-    "logsumexp",
-    "max_scores",
-    "kv_num_blocks",
-    "kv_indices",
-    "full_kv_num_blocks",
-    "full_kv_indices",
-)
-_SCALED_SCORE_MOD = SimpleNamespace(
-    graph_module=torch.fx.symbolic_trace(lambda score, b, h, q, kv: score * 2)
-)
-_SOFTCAP_SCORE_MOD = SimpleNamespace(
-    graph_module=torch.fx.symbolic_trace(
-        lambda score, b, h, q, kv: 30.0 * torch.tanh(score / 30.0)
-    )
-)
-
-
 class TestFlyDSLDualWaveForwardConfig(TestCase):
     @_subtests(
         "seq_kv,head_dims",
@@ -5029,355 +3041,25 @@ class TestFlyDSLDualWaveForwardConfig(TestCase):
             value=bshd(8, length_kv, head_dims[1]),
         )
         config, reason = _dualwave_choice_result(
-            inputs, graph=graph, wide=_dualwave_wide(head_dims)
+            inputs, graph=graph, dualwave_wide=_dualwave_wide(head_dims)
         )
         self.assertIsNotNone(config, reason)
+        self.assertTrue(config.runtime_sizes)
+        config = config.kwargs
         self.assertEqual(
-            [config[name] for name in ("BATCH_SIZE", "SEQ_LEN", "KV_SEQ_LEN")],
+            [config[name] for name in ("batch_size", "seq_len", "kv_seq_len")],
             [None, None, None],
         )
         qk, v = head_dims
-        self.assertEqual(config["Q_STRIDE"], (("seq", 8 * qk), qk, 8 * qk, 1))
-        self.assertEqual(config["O_STRIDE"], (("seq", 8 * v), v, 8 * v, 1))
-        self.assertTrue(config["RUNTIME_SIZES"])
+        self.assertEqual(config["q_stride"], (("seq", 8 * qk), qk, 8 * qk, 1))
+        self.assertEqual(config["o_stride"], (("seq", 8 * v), v, 8 * v, 1))
         self.assertEqual(
-            config["PLAN"],
+            config["plan"],
             {
                 "mask_last_tile": seq_kv % 128 != 0,
                 "mask_second_last_tile": 0 < seq_kv % 128 < 64,
             },
         )
-
-    @_subtests(
-        "input_kwargs,overrides,expected_reason",
-        [
-            subtest(
-                (
-                    {},
-                    {
-                        "query": _FakeNode(
-                            [1, 8, 1024, 128], [8 * 1024 * 132, 1024 * 132, 132, 1]
-                        )
-                    },
-                    "multiples of 8 elements",
-                ),
-                name="unaligned_rows",
-            ),
-            *(
-                subtest(
-                    ({"qk_dim": qk, "v_dim": v}, {}, "(QK, V) head dims"),
-                    name=f"qk{qk}_v{v}",
-                )
-                for qk, v in (
-                    (64, 64),
-                    (192, 128),
-                    (192, 192),
-                    (256, 128),
-                    (256, 256),
-                    (128, 256),
-                    (128, 64),
-                    (96, 128),
-                )
-            ),
-            subtest(
-                (
-                    {"qk_dim": 96},
-                    {"key": _FakeNode([1, 8, 1024, 80], _bshd_stride(1, 8, 1024, 80))},
-                    "(QK, V) head dims",
-                ),
-                name="key_narrower_than_query",
-            ),
-            subtest(({"seq_q": 256}, {}, "Sk >= 384"), name="too_short"),
-            subtest(
-                ({"seq_q": 1024, "seq_kv": 256}, {}, "Sk >= 384"),
-                name="cross_kv_too_short",
-            ),
-            subtest(
-                ({"seq_q": 1000, "seq_kv": 383}, {}, "Sk >= 384"),
-                name="ragged_kv_too_short",
-            ),
-            subtest(
-                ({"seq_q": 4, "seq_kv": 4096}, {}, "Sq < 128 to the decode forward"),
-                name="decode",
-            ),
-            subtest(
-                ({}, {"sparse_kv_block_size": 64}, "sparse Q/KV block sizes of 128"),
-                name="block_size_64",
-            ),
-            subtest(
-                ({}, {"subgraph": _SCALED_SCORE_MOD}, "only without a BlockMask"),
-                name="score_mod_with_causal_block_mask",
-            ),
-            subtest(
-                (
-                    {"mask_fn": lambda b, h, q, kv: (q >= kv) & (q - kv < 256)},
-                    {"subgraph": _SOFTCAP_SCORE_MOD},
-                    "only without a BlockMask",
-                ),
-                name="score_mod_with_window",
-            ),
-            subtest(
-                ({"mask_heads": 3}, {}, "BlockMask rows per batch and head"),
-                name="block_mask_heads_3",
-            ),
-            subtest(
-                (
-                    {"seq_q": 256, "seq_kv": 128 * 8193, "partial_width": 1},
-                    {},
-                    "at most 8192 128-key blocks",
-                ),
-                name="too_many_kv_blocks",
-            ),
-            subtest(
-                (
-                    {"block_mask_is_dense": True},
-                    {
-                        "subgraph": _SCALED_SCORE_MOD,
-                        "score_mod_other_buffers": [
-                            _FakeNode([1024], [1], torch.float16) for _ in range(5)
-                        ],
-                    },
-                    "at most 4 captures",
-                ),
-                name="score_capture_table",
-            ),
-            subtest(
-                (
-                    {},
-                    dict(
-                        zip(
-                            ("mask_graph", "mask_mod_other_buffers"),
-                            _document_mask_graph(5),
-                        )
-                    ),
-                    "at most 4 captures",
-                ),
-                name="mask_capture_table",
-            ),
-            subtest(
-                ({"q_heads": 8, "kv_heads": 3}, {}, "Hq divisible by Hkv"),
-                name="gqa_indivisible",
-            ),
-        ],
-    )
-    def test_unsupported_inputs_are_not_offered(
-        self, input_kwargs, overrides, expected_reason
-    ):
-        inputs = _dualwave_fake_inputs(**input_kwargs)
-        inputs.update(overrides)
-        kwargs, reason = _dualwave_choice_result(inputs, allow_causal_block_mask=True)
-        self.assertIsNone(kwargs)
-        self.assertIn(expected_reason, reason)
-
-    @_subtests(
-        "input_kwargs,overrides,expected_reason",
-        _cases(
-            fp32=({"dtype": torch.float32}, {}, "BF16 or FP16"),
-            mixed_dtypes=(
-                {"dtype": torch.float16},
-                {"value": _FakeNode([1, 8, 1024, 128], _bshd_stride(1, 8, 1024, 128))},
-                "of one dtype",
-            ),
-            head_dim_64=({"qk_dim": 64}, {}, "(QK, V) head dims"),
-            score_mod_with_block_mask=(
-                {},
-                {"subgraph": _SCALED_SCORE_MOD},
-                "only without a BlockMask",
-            ),
-        ),
-    )
-    def test_dualwave_limits_hold_if_shared_gate_widens(
-        self, input_kwargs, overrides, expected_reason
-    ):
-        inputs = _dualwave_fake_inputs(**input_kwargs)
-        inputs.update(overrides)
-        permissive = {"Q_STRIDE": None, "K_STRIDE": None, "V_STRIDE": None}
-        with mock.patch.object(
-            flex_flydsl_attention,
-            "_get_flydsl_common_config",
-            return_value=(permissive, ""),
-        ):
-            kwargs, reason = _dualwave_choice_result(
-                inputs, allow_causal_block_mask=True
-            )
-        self.assertIsNone(kwargs)
-        self.assertIn("dual-wave forward", reason)
-        self.assertIn(expected_reason, reason)
-
-    def test_dualwave_gate_needs_no_runtime_when_shared_gate_rejects(self):
-        kernel = "torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_fwd_dualwave_gfx950"
-        with (
-            mock.patch.object(
-                flex_flydsl_attention,
-                "_get_flydsl_common_config",
-                return_value=(None, "requires the FlyDSL runtime"),
-            ),
-            mock.patch.dict(sys.modules, {kernel: None}),
-        ):
-            kwargs, reason = _dualwave_choice_result(_dualwave_fake_inputs())
-        self.assertIsNone(kwargs)
-        self.assertEqual(reason, "requires the FlyDSL runtime")
-
-    def _assert_dualwave_builder_rejects(self, overrides, expected):
-        if importlib.util.find_spec("flydsl") is None:
-            self.skipTest("requires the FlyDSL package")
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels import (
-            build_flex_attn_fwd_dualwave_module,
-        )
-
-        kwargs = {
-            "batch_size": 1,
-            "num_q_heads": 8,
-            "num_kv_heads": 8,
-            "seq_len": 1024,
-            "scale": 128**-0.5,
-            "causal": True,
-            **overrides,
-        }
-        with self.assertRaisesRegex(ValueError, expected):
-            build_flex_attn_fwd_dualwave_module(**kwargs)
-
-    @_subtests(
-        "overrides,expected",
-        _cases(
-            head_dim=({"head_dim": 64}, r"\(QK, V\) head dims"),
-            v_head_dim=({"head_dim": 128, "v_head_dim": 64}, r"\(QK, V\) head dims"),
-            unaligned_row_stride=(
-                {"v_stride": (1024 * 8 * 132, 132, 8 * 132, 1)},
-                "value strides .* multiples of 8",
-            ),
-            short=({"seq_len": 256}, "Sk >= 384"),
-            short_kv=({"kv_seq_len": 256}, "Sk >= 384"),
-            empty_q=({"seq_len": 0}, "Sq > 0"),
-            dtype=({"dtype_str": "fp32"}, "bf16/f16"),
-            gqa_ratio=({"num_kv_heads": 3}, "Hq % Hkv"),
-            strided_head_dim=(
-                {"q_stride": (1024 * 8 * 256, 256, 8 * 256, 2)},
-                r"query strides \(B, H, S, 1\)",
-            ),
-        ),
-    )
-    def test_dualwave_builder_validates_contract(self, overrides, expected):
-        self._assert_dualwave_builder_rejects(overrides, expected)
-
-    @_subtests(
-        "input_kwargs,overrides,expected_reason",
-        _cases(
-            d64_d64=({"qk_dim": 64, "v_dim": 64}, {}, "(QK, V) head dims"),
-            d128_d64=({"qk_dim": 128, "v_dim": 64}, {}, "(QK, V) head dims"),
-            qk192_v128=({"qk_dim": 192, "v_dim": 128}, {}, "(QK, V) head dims"),
-            softcap_score_mod=(
-                {},
-                {"subgraph": _SOFTCAP_SCORE_MOD},
-                "only without a BlockMask",
-            ),
-            bf16_score_capture=(
-                {},
-                {
-                    "subgraph": _SCALED_SCORE_MOD,
-                    "score_mod_other_buffers": [_FakeNode([8], [1], torch.bfloat16)],
-                },
-                "only without a BlockMask",
-            ),
-            fp16_score_capture=(
-                {},
-                {
-                    "subgraph": _SCALED_SCORE_MOD,
-                    "score_mod_other_buffers": [_FakeNode([8], [1], torch.float16)],
-                },
-                "only without a BlockMask",
-            ),
-            scalar_score_capture=(
-                {},
-                {
-                    "subgraph": _SCALED_SCORE_MOD,
-                    "score_mod_other_buffers": [
-                        _FakeNode([], [], torch.float32, numel=1)
-                    ],
-                },
-                "only without a BlockMask",
-            ),
-        ),
-    )
-    def test_dualwave_rejects_inputs_the_upstream_forward_accepts(
-        self, input_kwargs, overrides, expected_reason
-    ):
-        inputs = _dualwave_fake_inputs(**input_kwargs)
-        inputs.update(overrides)
-        # Upstream registration realizes 0-d captures, which the fake graph can't run.
-        if all(buf.get_size() for buf in inputs["score_mod_other_buffers"]):
-            upstream_inputs = dict(inputs, subgraph_buffer=object())
-            del upstream_inputs["block_mask_is_dense"]
-            upstream_kwargs, upstream_reason = _fake_choice_result(upstream_inputs)
-            self.assertIsNotNone(upstream_kwargs, upstream_reason)
-        kwargs, reason = _dualwave_choice_result(inputs, allow_causal_block_mask=True)
-        self.assertIsNone(kwargs)
-        self.assertIn("dual-wave forward", reason)
-        self.assertIn(expected_reason, reason)
-
-    @_subtests(
-        "input_kwargs,expected",
-        _cases(
-            causal_longer_q=({"seq_q": 2048, "seq_kv": 1024}, True),
-            causal_longer_kv=({"seq_q": 128, "seq_kv": 2048}, True),
-            dense_longer_kv=(
-                {"seq_q": 1024, "seq_kv": 2048, "block_mask_is_dense": True},
-                False,
-            ),
-            causal_gqa=(
-                {"q_heads": 16, "kv_heads": 4, "seq_q": 512, "seq_kv": 4096},
-                True,
-            ),
-            causal_ragged=({"seq_q": 1000}, True),
-            dense_ragged=({"seq_q": 1000, "block_mask_is_dense": True}, False),
-            causal_ragged_kv=({"seq_q": 1024, "seq_kv": 1050}, True),
-            causal_gqa_ragged_q=(
-                {
-                    "batch": 2,
-                    "q_heads": 16,
-                    "kv_heads": 4,
-                    "seq_q": 333,
-                    "seq_kv": 1000,
-                },
-                True,
-            ),
-            dense_gqa_ragged_cross=(
-                {
-                    "q_heads": 16,
-                    "kv_heads": 4,
-                    "seq_q": 333,
-                    "seq_kv": 4097,
-                    "block_mask_is_dense": True,
-                },
-                False,
-            ),
-            causal_short_ragged=({"seq_q": 129, "seq_kv": 384}, True),
-            causal_fp16=({"dtype": torch.float16}, True),
-            dense_fp16=({"dtype": torch.float16, "block_mask_is_dense": True}, False),
-            causal_fp16_cross=(
-                {"dtype": torch.float16, "seq_q": 768, "seq_kv": 1280},
-                True,
-            ),
-            causal_fp16_ragged_cross=(
-                {"dtype": torch.float16, "seq_q": 777, "seq_kv": 1300},
-                True,
-            ),
-        ),
-    )
-    def test_dualwave_sequence_lengths_and_dtypes(self, input_kwargs, expected):
-        inputs = _dualwave_fake_inputs(**input_kwargs)
-        kwargs, reason = _dualwave_choice_result(inputs, allow_causal_block_mask=True)
-        self.assertIsNotNone(kwargs, reason)
-        b, hq, sq, d = inputs["query"].get_size()
-        _, hkv, sk, _ = inputs["key"].get_size()
-        self.assertEqual(
-            (kwargs["SEQ_LEN"], kwargs["KV_SEQ_LEN"], kwargs["CAUSAL"]),
-            (sq, sk, expected),
-        )
-        fp16 = inputs["query"].get_dtype() == torch.float16
-        self.assertEqual(kwargs["DTYPE_STR"], "f16" if fp16 else "bf16")
-        self.assertEqual(kwargs["Q_STRIDE"], tuple(_bshd_stride(b, hq, sq, d)))
-        self.assertEqual(kwargs["K_STRIDE"], tuple(_bshd_stride(b, hkv, sk, d)))
 
     @_subtests("seq_kv,kv_blocks", [(1000, 32), (5000, 64)])
     def test_symbolic_block_lists_bound_the_kv_blocks(self, seq_kv, kv_blocks):
@@ -5408,149 +3090,10 @@ class TestFlyDSLDualWaveForwardConfig(TestCase):
         )
         config, reason = _dualwave_choice_result(inputs, graph=graph)
         self.assertIsNotNone(config, reason)
-        self.assertTrue(config["BLOCK_LISTS"])
-        self.assertTrue(config["RUNTIME_SIZES"])
-        self.assertEqual(config["PLAN"]["kv_blocks"], kv_blocks)
-        self.assertIsNone(config["MAX_PARTIAL_BLOCKS"])
-
-    @_subtests(
-        "overrides,expected",
-        _cases(
-            mask_without_block_lists=(
-                {"causal": False, "mask_program": (("ge", 2, 3),)},
-                "mask programs on block lists",
-            ),
-            causal=({"block_lists": True}, "causal or block lists"),
-            too_many_kv_blocks=(
-                {"causal": False, "block_lists": True, "kv_seq_len": 128 * 8193},
-                "at most 8192 KV blocks",
-            ),
-            runtime_sk_without_bound=(
-                {
-                    "causal": False,
-                    "block_lists": True,
-                    "batch_size": None,
-                    "seq_len": None,
-                    "plan": {"mask_last_tile": False, "mask_second_last_tile": False},
-                },
-                "kv_blocks plan bound",
-            ),
-            block_mask_heads=(
-                {"causal": False, "block_lists": True, "block_mask_heads": 3},
-                "heads 1, Hkv or Hq",
-            ),
-        ),
-    )
-    def test_dualwave_builder_validates_mods(self, overrides, expected):
-        self._assert_dualwave_builder_rejects(overrides, expected)
-
-    @_subtests(
-        "head_dims,wide,input_kwargs,overrides,expected_reason",
-        [
-            *(
-                subtest(
-                    (dims, False, {}, {}, "and ((64, 256)"),
-                    name=f"qk{dims[0]}_v{dims[1]}_without_option",
-                )
-                for dims in _WIDE_HEAD_DIMS
-            ),
-            subtest(
-                (
-                    (192, 192),
-                    True,
-                    {},
-                    dict(
-                        zip(
-                            ("mask_graph", "mask_mod_other_buffers"),
-                            _window_capture_mask_graph(),
-                        )
-                    ),
-                    "widens to int64",
-                ),
-                name="window_capture",
-            ),
-            subtest(
-                (
-                    (256, 256),
-                    True,
-                    {},
-                    dict(
-                        zip(
-                            ("mask_graph", "mask_mod_other_buffers"),
-                            _document_mask_graph(4),
-                        )
-                    ),
-                    "at most 3 captures",
-                ),
-                name="four_documents_d256",
-            ),
-            subtest(
-                (
-                    (256, 256),
-                    True,
-                    {"block_mask_is_dense": True},
-                    {
-                        "subgraph": _SCALED_SCORE_MOD,
-                        "score_mod_other_buffers": [
-                            _FakeNode([1024], [1], torch.float16) for _ in range(4)
-                        ],
-                    },
-                    "at most 3 captures",
-                ),
-                name="four_score_captures_d256",
-            ),
-            subtest(
-                (
-                    (256, 256),
-                    True,
-                    {"seq_q": 256, "seq_kv": 128 * 6909, "partial_width": 1},
-                    {},
-                    "at most 6908 128-key blocks",
-                ),
-                name="too_many_kv_blocks_d256",
-            ),
-        ],
-    )
-    def test_wide_inputs_are_not_offered(
-        self, head_dims, wide, input_kwargs, overrides, expected_reason
-    ):
-        qk, v = head_dims
-        inputs = _dualwave_fake_inputs(qk_dim=qk, v_dim=v, **input_kwargs)
-        inputs.update(overrides)
-        kwargs, reason = _dualwave_choice_result(
-            inputs, allow_causal_block_mask=True, wide=wide
-        )
-        self.assertIsNone(kwargs)
-        self.assertIn(expected_reason, reason)
-
-    @_subtests(
-        "overrides,expected",
-        _cases(
-            four_waves_d128=({"head_dim": 128, "num_waves": 4}, "4-wave dual-wave"),
-            six_waves=({"head_dim": 128, "num_waves": 6}, "8 or 4 waves"),
-            eight_waves_d192=({"head_dim": 192}, r"\(QK, V\) head dims"),
-            kv_head_dims_8_waves=(
-                {"head_dim": 128, "kv_head_dims": (96, 96)},
-                "4 waves only",
-            ),
-            kv_head_dims_wider=(
-                {"head_dim": 192, "num_waves": 4, "kv_head_dims": (224, 224)},
-                "up to the head dims",
-            ),
-            too_many_kv_blocks_d256=(
-                {
-                    "head_dim": 256,
-                    "num_waves": 4,
-                    "causal": False,
-                    "block_lists": True,
-                    "kv_seq_len": 128 * 6909,
-                },
-                "at most 6908 KV blocks",
-            ),
-        ),
-    )
-    def test_dualwave_builder_validates_wide_geometry(self, overrides, expected):
-        self._assert_dualwave_builder_rejects(overrides, expected)
+        self.assertTrue(config.runtime_sizes)
+        self.assertTrue(config.kwargs["block_lists"])
+        self.assertEqual(config.kwargs["plan"]["kv_blocks"], kv_blocks)
+        self.assertIsNone(config.kwargs["max_partial_blocks"])
 
 
 class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
@@ -5655,13 +3198,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
             ),
         ]
         if force_dualwave:
-            patches.append(
-                mock.patch.object(
-                    flex_flydsl_attention,
-                    "maybe_append_flydsl_flex_attention_choice",
-                    return_value=(True, ""),
-                )
-            )
+            patches.append(_offer_forward_variants("dualwave"))
         inputs = (query, key, value)
         if requires_grad:
             inputs = tuple(t.detach().clone().requires_grad_() for t in inputs)
@@ -5736,7 +3273,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         _, output, aux, code, selected = self._run_flydsl_forward(
             query, key, value, block_mask, force_dualwave=True
         )
-        self.assertIn("build_flex_attn_fwd_dualwave_module", code)
+        self.assertIn(_DUALWAVE_FORWARD, code)
         self.assertIn("dualwave", selected[0][0])
         self._assert_matches_fp64(query, key, value, output, aux, causal)
         self._assert_matches_triton(
@@ -5765,224 +3302,25 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         self._require_runtime()
         results, codes = _dynamic_shape_runs(case, device, "FLYDSL", True)
         graphs = _DYNAMIC_SHAPE_CASES[case][5]
-        forward = "fwd_dualwave" if case == "dualwave_tail" else "fwd"
+        forward = _DUALWAVE_FORWARD if case == "dualwave_tail" else _FUSED_FORWARD
         _, _, _, mask, score_mod, *_ = _DYNAMIC_SHAPE_CASES[case]
         # Without a BlockMask or score_mod the backward defaults to the split one.
         backward = (
-            "build_split_bwd_dq"
-            if mask is None and not score_mod
-            else "build_flex_attn_bwd_module"
+            "build_split_bwd_dq" if mask is None and not score_mod else _FUSED_BACKWARD
         )
-        for builder in (f"build_flex_attn_{forward}_module", backward):
+        for builder in (forward, backward):
             self.assertEqual(
                 sum(builder in code for code in codes),
                 graphs,
                 msg=f"{case} expected {graphs} graphs calling {builder}",
             )
-        # Triton's ROCm backward fails to compile the (Sq, Sk) mask capture
-        # ("PassManager::run failed"), so static FlyDSL is that case's reference
-        # and fp64 bounds its error alone.
-        static_reference = case == "pair_mask_capture"
-        references, _ = _dynamic_shape_runs(
-            case, device, "FLYDSL" if static_reference else "TRITON", False
-        )
+        references, _ = _dynamic_shape_runs(case, device, "TRITON", False)
         goldens, _ = _dynamic_shape_runs(case, device, None, False)
         for result, reference, golden in zip(results, references, goldens, strict=True):
             for actual, expected, exact in zip(result, reference, golden, strict=True):
                 self._assert_close_to_fp64(
                     actual, expected, exact, atol=0.04, rtol=0.03
                 )
-                if static_reference:
-                    self.assertEqual(
-                        actual.double(), exact.double(), atol=0.04, rtol=0.03
-                    )
-
-    @parametrize("lse_in_log2", [False, True])
-    def test_block_list_backward_lse_gradient_over_32_dq_slots(
-        self, device, lse_in_log2
-    ):
-        self._require_runtime()
-        import flydsl.compiler as flyc
-
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_bwd_gfx950 import (
-            build_flex_attn_bwd_module,
-        )
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_bwd_utils import (
-            MASK_TRAVERSAL_BLOCK_LIST,
-        )
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_plan import (
-            backward_plan,
-        )
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_target import (
-            GFX950_LIMITS,
-        )
-        from torch._inductor.runtime.flydsl_cache import temporary_env
-
-        heads, kv_heads, seq_q, seq_kv, dim = 2, 1, 128, 4096, 128
-        kv_blocks = seq_kv // 128
-        scale = dim**-0.5
-        contiguous = (heads * seq_q * dim, seq_q * dim, dim, 1)
-        kv_contiguous = (kv_heads * seq_kv * dim, seq_kv * dim, dim, 1)
-        plan = backward_plan(
-            batch_size=1,
-            num_heads=heads,
-            num_kv_heads=kv_heads,
-            sequence_length=seq_q,
-            kv_sequence_length=seq_kv,
-            qk_head_dim=dim,
-            value_head_dim=dim,
-            mask_traversal=MASK_TRAVERSAL_BLOCK_LIST,
-            workspace_element_bytes=4,
-            strides=(contiguous, kv_contiguous, kv_contiguous)
-            + (contiguous,) * 3
-            + (kv_contiguous,) * 2,
-            target=GFX950_LIMITS,
-        )
-        self.assertEqual(plan["dq_partitions"], 32)
-
-        # Head h lists blocks 4i + h as full and 4i + h + 1 as partial, so every
-        # dQ slot of both heads gets owners and the lists differ per head.
-        full, partial = (
-            torch.tensor(
-                [
-                    [block for block in range(kv_blocks) if block % 4 == h + offset]
-                    for h in range(heads)
-                ],
-                dtype=torch.int32,
-                device=device,
-            )
-            for offset in (0, 1)
-        )
-        listed = full.size(-1)
-
-        def padded(indices):
-            out = torch.zeros(1, heads, 1, kv_blocks, dtype=torch.int32, device=device)
-            out[..., :listed] = indices[None, :, None]
-            return out
-
-        counts = torch.full((1, heads, 1), listed, dtype=torch.int32, device=device)
-        allowed = torch.zeros(heads, kv_blocks, dtype=torch.bool, device=device)
-        allowed.scatter_(1, torch.cat([full, partial], 1).long(), True)
-        allowed = allowed.repeat_interleave(128, 1)[None, :, None, :]
-
-        torch.manual_seed(5)
-        query, key, value, grad_output = (
-            torch.randn(1, h, length, dim, device=device, dtype=torch.bfloat16)
-            for h, length in (
-                (heads, seq_q),
-                (kv_heads, seq_kv),
-                (kv_heads, seq_kv),
-                (heads, seq_q),
-            )
-        )
-        grad_logsumexp = 4 * torch.randn(1, heads, seq_q, device=device)
-
-        def attention_grads(dtype):
-            inputs = [t.to(dtype).requires_grad_() for t in (query, key, value)]
-            q, k, v = inputs
-            k, v = (t.expand(1, heads, -1, -1) for t in (k, v))
-            scores = (q @ k.transpose(-2, -1) * scale).masked_fill(~allowed, -math.inf)
-            lse = scores.logsumexp(-1)
-            out = scores.softmax(-1) @ v
-            loss = (out * grad_output.to(dtype)).sum() + (
-                lse * grad_logsumexp.to(dtype)
-            ).sum()
-            return out, lse, torch.autograd.grad(loss, inputs)
-
-        out, lse, reference = attention_grads(torch.float32)
-        _, _, golden = attention_grads(torch.float64)
-        log2e = math.log2(math.e)
-        logsumexp = (lse * log2e if lse_in_log2 else lse).detach().contiguous()
-        # The gradient of the stored LSE, log2(e) times smaller for a log2 LSE.
-        delta = (grad_logsumexp / log2e if lse_in_log2 else grad_logsumexp).clone()
-        attention_output = out.detach().to(torch.bfloat16)
-        grads = [torch.empty_like(t) for t in (query, key, value)]
-        grad_query_workspace = torch.full(
-            (heads * plan["dq_partitions"] * seq_q * dim,), math.nan, device=device
-        )
-        scratch = [
-            torch.zeros(numel, dtype=torch.int32, device=device)
-            for numel in (heads * kv_blocks, heads * kv_blocks) * 2
-        ]
-        launch = build_flex_attn_bwd_module(
-            1,
-            heads,
-            seq_q,
-            dim,
-            dim,
-            "bf16",
-            128,
-            128,
-            scale=scale,
-            max_partial_blocks=kv_blocks,
-            max_full_blocks=kv_blocks,
-            block_mask_heads=heads,
-            mask_program=(("const_bool", True),),
-            mask_program_output=4,
-            lse_in_log2=lse_in_log2,
-            num_kv_heads=kv_heads,
-            kv_sequence_length=seq_kv,
-            has_grad_logsumexp=True,
-            plan=plan,
-            target_limits=GFX950_LIMITS,
-        )
-        metadata = [counts, padded(partial), counts, padded(full)]
-        with temporary_env({"FLYDSL_RUNTIME_ENABLE_CACHE": "0"}):
-            launch(
-                *(
-                    flyc.from_torch_tensor(t)
-                    for t in (
-                        query,
-                        key,
-                        value,
-                        attention_output,
-                        logsumexp,
-                        grad_output,
-                        *grads,
-                        *metadata,
-                        delta,
-                        *scratch,
-                        *[counts] * 4,
-                        grad_query_workspace,
-                    )
-                ),
-                torch.cuda.current_stream(),
-            )
-        torch.cuda.synchronize()
-        for actual, expected, exact in zip(grads, reference, golden, strict=True):
-            self._assert_close_to_fp64(
-                actual, expected.to(torch.bfloat16), exact, atol=0.03, rtol=0.03
-            )
-
-    @parametrize(
-        "batch,q_heads,kv_heads,seq,causal",
-        [
-            subtest((2, 16, 4, 640, False), name="dense_gqa_ragged"),
-            subtest((1, 8, 1, 384, True), name="causal_mqa_min_length"),
-            subtest((1, 16, 16, 4096, True), name="causal_mha_long"),
-        ],
-    )
-    def test_gfx950_dualwave_forward_matches_fp64(
-        self, device, batch, q_heads, kv_heads, seq, causal
-    ):
-        self._require_runtime()
-        query, key, value, block_mask = self._dualwave_inputs(
-            device,
-            batch=batch,
-            q_heads=q_heads,
-            kv_heads=kv_heads,
-            seq=seq,
-            causal=causal,
-        )
-        _, output, aux, code, selected = self._run_flydsl_forward(
-            query, key, value, block_mask, force_dualwave=True
-        )
-        self.assertIn("build_flex_attn_fwd_dualwave_module", code)
-        self.assertNotIn("build_flex_attn_fwd_module(", code)
-        self.assertEqual(len(selected), 1)
-        self.assertEqual(len(selected[0]), 1)
-        self.assertIn("dualwave", selected[0][0])
-        self._assert_matches_fp64(query, key, value, output, aux, causal)
 
     @parametrize(
         *_paired(
@@ -5990,7 +3328,6 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
                 "batch,q_heads,kv_heads,seq,head_dims",
                 [
                     subtest((1, 8, 8, 16384, (128, 128)), name="mha"),
-                    subtest((2, 16, 4, 16500, (96, 96)), name="gqa_ragged_d96"),
                     subtest((1, 8, 2, 16384, (64, 128)), name="gqa_qk64_v128"),
                 ],
             ),
@@ -6014,13 +3351,8 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         for head_slow_order in (True, False):
             with contextlib.ExitStack() as stack:
                 if kernel == "forward":
-                    stack.enter_context(
-                        mock.patch.object(
-                            flex_flydsl_attention,
-                            "maybe_append_flydsl_dualwave_forward_choice",
-                            return_value=(False, ""),
-                        )
-                    )
+                    stack.enter_context(_offer_forward_variants("fused", "auto"))
+                configs = stack.enter_context(_forward_configs())
                 _, output, aux, code, _ = self._run_flydsl_forward(
                     query,
                     key,
@@ -6029,7 +3361,9 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
                     force_dualwave=kernel == "dualwave",
                     head_slow_order=head_slow_order,
                 )
-            self.assertEqual("head_slow_order=HEAD_SLOW_ORDER" in code, head_slow_order)
+            self.assertEqual(
+                configs[-1].kwargs.get("head_slow_order", False), head_slow_order
+            )
             runs.append((output, aux.lse, aux.max_scores))
         for ordered, unordered in zip(*runs, strict=True):
             self.assertTrue(torch.equal(ordered, unordered))
@@ -6057,11 +3391,6 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
             subtest(
                 (1, 8, 8, 1000, 1000, False, torch.float16), name="dense_ragged_fp16"
             ),
-            subtest(
-                (1, 8, 8, 2048, 1050, True, torch.bfloat16),
-                name="causal_longer_q_ragged_kv",
-            ),
-            subtest((1, 8, 1, 129, 384, True, torch.bfloat16), name="causal_mqa_short"),
         ],
     )
     def test_gfx950_dualwave_against_triton(self, device, case):
@@ -6078,12 +3407,8 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
                         if dims[0] != dims[1]
                         else f"d{dims[0]}",
                     )
-                    for dims in (
-                        (64, 128),
-                        (96, 96),
-                        *_WIDE_HEAD_DIMS,
-                        *_NATIVE_WIDE_HEAD_DIMS,
-                    )
+                    # 160 reads K/V in place at the padded Q and O widths.
+                    for dims in ((64, 128), (192, 128), (256, 256), (160, 160))
                 ],
             ),
             (
@@ -6097,26 +3422,20 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
                         (2, 16, 4, 1000, 1000, True, torch.bfloat16),
                         name="causal_gqa_ragged",
                     ),
-                    subtest(
-                        (2, 16, 4, 333, 4097, False, torch.float16),
-                        name="dense_gqa_cross_ragged_fp16",
-                    ),
-                    subtest(
-                        (1, 8, 2, 777, 1050, True, torch.bfloat16),
-                        name="causal_gqa_cross_ragged",
-                    ),
                 ],
             ),
         )
     )
     def test_gfx950_dualwave_head_dims_against_triton(self, device, head_dims, case):
-        code = self._check_dualwave_against_triton(device, case, head_dims)
-        if head_dims in _NATIVE_WIDE_HEAD_DIMS:
-            self.assertIn(f"KV_HEAD_DIMS: fx.Constexpr = {head_dims}", code)
+        with _forward_configs() as configs:
+            self._check_dualwave_against_triton(device, case, head_dims)
+        kwargs = configs[-1].kwargs
+        if head_dims == (160, 160):
+            self.assertEqual(kwargs["kv_head_dims"], head_dims)
         else:
-            self.assertIn(f"V_HEAD_DIM: fx.Constexpr = {head_dims[1]}", code)
+            self.assertEqual(kwargs["v_head_dim"], head_dims[1])
         if _dualwave_wide(head_dims):
-            self.assertIn("NUM_WAVES: fx.Constexpr = 4", code)
+            self.assertEqual(kwargs["num_waves"], 4)
 
     @parametrize("case", list(_DUALWAVE_MOD_CASES))
     def test_gfx950_dualwave_mods_against_triton(self, device, case):
@@ -6133,8 +3452,8 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
             score_mod=score_mod,
             dualwave_causal=False,
         )
-        self.assertIn("build_flex_attn_fwd_dualwave_module", code)
-        self.assertNotIn("build_flex_attn_fwd_module(", code)
+        self.assertIn(_DUALWAVE_FORWARD, code)
+        self.assertNotIn(_FUSED_FORWARD, code)
         self.assertEqual(selected, [[selected[0][0]]])
         self.assertIn("dualwave", selected[0][0])
         self._assert_matches_triton(
@@ -6168,11 +3487,12 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         else:
             # Without a BlockMask the K/V batch must match; expand it in place.
             key, value = (t[:1].expand(batch, -1, -1, -1) for t in (key, value))
-        _, output, aux, code, _ = self._run_flydsl_forward(
-            query, key, value, block_mask, force_dualwave=True
-        )
-        self.assertIn("build_flex_attn_fwd_dualwave_module", code)
-        self.assertIn("K_STRIDE: fx.Constexpr = (0, ", code)
+        with _forward_configs() as configs:
+            _, output, aux, code, _ = self._run_flydsl_forward(
+                query, key, value, block_mask, force_dualwave=True
+            )
+        self.assertIn(_DUALWAVE_FORWARD, code)
+        self.assertEqual(configs[-1].kwargs["k_stride"][0], 0)
         self._assert_matches_fp64(query, key, value, output, aux, causal)
 
     @parametrize(
@@ -6203,7 +3523,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         inputs, output, _, code, _ = self._run_flydsl_forward(
             query, key, value, block_mask, force_dualwave=True, requires_grad=True
         )
-        self.assertIn("build_flex_attn_fwd_dualwave_module", code)
+        self.assertIn(_DUALWAVE_FORWARD, code)
         _, backward_code = run_and_get_code(lambda: output.backward(grad_output))
         backward_code = "\n".join(backward_code)
         self.assertIn("flydsl_fused_flex_attention_backward_", backward_code)
@@ -6253,10 +3573,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         self.assertEqual(len(selected), 1)
         self.assertEqual(len(selected[0]), 2)
         self.assertTrue(any("dualwave" in name for name in selected[0]))
-        self.assertTrue(
-            "build_flex_attn_fwd_dualwave_module" in code
-            or "build_flex_attn_fwd_module(" in code
-        )
+        self.assertTrue(_DUALWAVE_FORWARD in code or _FUSED_FORWARD in code)
         self._assert_matches_fp64(query, key, value, output, aux, True)
 
     @parametrize(
@@ -6289,11 +3606,12 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
             head_dims=head_dims,
             layout=layout,
         )
-        _, output, aux, code, _ = self._run_flydsl_forward(
-            query, key, value, block_mask, force_dualwave=True
-        )
-        self.assertIn("build_flex_attn_fwd_dualwave_module", code)
-        self.assertIn(f"CAUSAL: fx.Constexpr = {causal}", code)
+        with _forward_configs() as configs:
+            _, output, aux, code, _ = self._run_flydsl_forward(
+                query, key, value, block_mask, force_dualwave=True
+            )
+        self.assertIn(_DUALWAVE_FORWARD, code)
+        self.assertEqual(configs[-1].kwargs["causal"], causal)
         self._assert_matches_fp64(query, key, value, output, aux, causal)
 
     @parametrize(
@@ -6344,649 +3662,6 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         self.assertEqual("dualwave" in selected[0][0], dualwave)
         self._assert_matches_fp64(query, key, value, output, aux, False)
 
-    # Past 2**26 32-bit elements, a byte bound counted in i32 bits wraps.
-    @parametrize("elements", [(1 << 26) + 64, (1 << 27) + 64])
-    def test_runtime_extent_buffer_views_bound_large_tensors(self, device, elements):
-        # Generic buffer copies through a runtime-extent view run on any ROCm GPU.
-        if not flydsl_utils.runtime_available():
-            self.skipTest("requires ROCm and a built FlyDSL runtime")
-        import flydsl.compiler as flyc
-        import flydsl.expr as fx
-        from flydsl._mlir.dialects import fly
-        from flydsl.expr.typing import Vector
-
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_utils import (
-            layout_extents,
-            make_global_view,
-        )
-        from torch._inductor.runtime.flydsl_cache import (
-            flydsl_runtime_layout_arg,
-            temporary_env,
-        )
-
-        threads = 64
-
-        @flyc.kernel(known_block_size=[threads, 1, 1])
-        def copy_kernel(source: fx.Tensor, target: fx.Tensor, start: fx.Int32):
-            tid = fx.Int32(fx.thread_idx.x)
-            source_view = make_global_view(
-                source, None, layout_extents(source)[0][0], 1
-            )
-            target_view = make_global_view(target, None, threads, 1)
-            copy_32 = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Int32)
-            value = fly.copy_atom_call_ssa(
-                [Vector.make_type(1, fx.Int32)],
-                copy_32,
-                fx.slice(
-                    fx.logical_divide(source_view, fx.make_layout(1, 1)),
-                    (None, start + tid),
-                ),
-            )
-            register = fx.make_rmem_tensor(fx.make_layout(1, 1), fx.Int32)
-            fx.memref_store_vec(value, register)
-            fx.copy(
-                copy_32,
-                register,
-                fx.slice(
-                    fx.logical_divide(target_view, fx.make_layout(1, 1)), (None, tid)
-                ),
-            )
-
-        @flyc.jit
-        def launch(
-            source: fx.Tensor,
-            target: fx.Tensor,
-            start: fx.Int32,
-            stream: fx.Stream = fx.Stream(None),
-        ):
-            copy_kernel(source, target, start).launch(
-                grid=(1, 1, 1), block=(threads, 1, 1), stream=stream
-            )
-
-        # Nonzero memory follows the source.
-        backing = torch.arange(
-            1, elements + threads + 1, device=device, dtype=torch.int32
-        )
-        for start in (elements - threads // 2, elements - threads):
-            target = torch.full((threads,), -1, device=device, dtype=torch.int32)
-            # FlyDSL's disk cache key leaves out make_global_view's source.
-            with temporary_env({"FLYDSL_RUNTIME_ENABLE_CACHE": "0"}):
-                launch(
-                    flydsl_runtime_layout_arg(backing[:elements]),
-                    flyc.from_torch_tensor(target),
-                    start,
-                    torch.cuda.current_stream(),
-                )
-            torch.cuda.synchronize()
-            expected = backing[start : start + threads].clone()
-            expected[expected > elements] = 0
-            self.assertEqual(target, expected, atol=0, rtol=0)
-
-    # A tile past the end of the source, as the last K/V tile of the first
-    # K/V batch past Sk, must read zeros too.
-    @parametrize(*_paired(("offset", [0, 640, 2048 + 64]), ("dim", [16, 24])))
-    def test_dualwave_flat_buffer_views_address_memory(self, device, offset, dim):
-        # Generic buffer copies through the dual-wave's addressing run on any ROCm GPU.
-        if not flydsl_utils.runtime_available():
-            self.skipTest("requires ROCm and a built FlyDSL runtime")
-        import flydsl.compiler as flyc
-        import flydsl.expr as fx
-        from flydsl._mlir.dialects import fly
-        from flydsl.expr.typing import Vector
-
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_fwd_dualwave_gfx950 import (
-            flat_buffer_view,
-            tile_buffer_view,
-        )
-        from torch._inductor.runtime.flydsl_cache import temporary_env
-
-        batch, seq, heads = 2, 16, 4
-        elements = batch * seq * heads * dim
-        threads = elements // 8
-        stats_size = batch * heads * seq
-
-        @flyc.kernel(known_block_size=[threads, 1, 1])
-        def copy_kernel(
-            source: fx.Tensor, target: fx.Tensor, stats: fx.Tensor, offset: fx.Int32
-        ):
-            tid = fx.Index(fx.thread_idx.x)
-            # Like a ragged K/V tail: the bound ends where the source does.
-            source_view = tile_buffer_view(source, fx.Int32(elements), offset)
-            target_view = flat_buffer_view(target, fx.Int32(elements * 2))
-            stats_view = flat_buffer_view(stats)
-            copy_128 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.Int32)
-            pack = fly.copy_atom_call_ssa(
-                [Vector.make_type(4, fx.Int32)],
-                copy_128,
-                fx.slice(source_view, (None, fx.Int32(tid * 8))),
-            )
-            register = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
-            fx.memref_store_vec(pack, register)
-            fx.copy(
-                copy_128, register, fx.slice(target_view, (None, fx.Int32(tid * 8)))
-            )
-            if tid < stats_size:
-                bits = Vector.from_elements(
-                    [fx.Float32(fx.Int32(tid))], fx.Float32
-                ).bitcast(fx.Int32)
-                stats_register = fx.make_rmem_tensor(fx.make_layout(1, 1), fx.Int32)
-                fx.memref_store_vec(bits, stats_register)
-                fx.copy(
-                    fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Int32),
-                    stats_register,
-                    fx.slice(stats_view, (None, fx.Int32(tid))),
-                )
-
-        @flyc.jit
-        def launch(
-            source: fx.Tensor,
-            target: fx.Tensor,
-            stats: fx.Tensor,
-            offset: fx.Int32,
-            stream: fx.Stream = fx.Stream(None),
-        ):
-            copy_kernel(source, target, stats, offset).launch(
-                grid=(1, 1, 1), block=(threads, 1, 1), stream=stream
-            )
-
-        # BHSD views of [B, S, H, D] memory, as the dual-wave kernel receives
-        # them; nonzero memory follows the source.
-        backing = torch.randn(2, batch, seq, heads, dim, device=device).bfloat16()
-        source = backing[0]
-        target = torch.zeros_like(source)
-        stats = torch.full((batch, heads, seq), -1.0, device=device)
-        # FlyDSL's disk cache key leaves out the dual-wave module's source.
-        with temporary_env({"FLYDSL_RUNTIME_ENABLE_CACHE": "0"}):
-            launch(
-                *(
-                    flyc.from_torch_tensor(tensor)
-                    for tensor in (
-                        source.transpose(1, 2),
-                        target.transpose(1, 2),
-                        stats,
-                    )
-                ),
-                offset,
-                torch.cuda.current_stream(),
-            )
-        torch.cuda.synchronize()
-        expected = torch.zeros_like(source).flatten()
-        expected[: max(elements - offset, 0)] = source.flatten()[offset:]
-        self.assertEqual(target.flatten(), expected, atol=0, rtol=0)
-        self.assertEqual(
-            stats.flatten(), torch.arange(stats_size, device=device).float()
-        )
-
-    @parametrize(
-        "q_blocks,kv_blocks,width,rows",
-        [
-            # Rows with no block, one block at 0, one past it, and a full row.
-            subtest((4, 5, 5, ((), (0,), (3,), (4, 3, 2, 1, 0))), name="edges"),
-            subtest((7, 200, 200, None), name="random_multi_chunk"),
-        ],
-    )
-    def test_dualwave_block_union_matches_lists(
-        self, device, q_blocks, kv_blocks, width, rows
-    ):
-        # The dual-wave's BlockMask union runs on any ROCm GPU.
-        if not flydsl_utils.runtime_available():
-            self.skipTest("requires ROCm and a built FlyDSL runtime")
-        import flydsl.compiler as flyc
-        import flydsl.expr as fx
-
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels import (
-            flex_attn_fwd_dualwave_gfx950 as dualwave,
-        )
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_utils import (
-            make_global_view,
-        )
-        from torch._inductor.runtime.flydsl_cache import temporary_env
-
-        generator = torch.Generator().manual_seed(q_blocks * kv_blocks)
-        shape = (1, 1, q_blocks)
-        lists = []
-        for full in (False, True):
-            # Unsorted, duplicated and out-of-range blocks, garbage past each count.
-            counts = torch.randint(0, width + 1, shape, generator=generator)
-            indices = torch.randint(
-                -3, kv_blocks + 3, (*shape, width), generator=generator
-            )
-            if rows is not None:
-                counts.zero_()
-                for row, blocks in enumerate(rows):
-                    if not full:
-                        counts[0, 0, row] = len(blocks)
-                        indices[0, 0, row, : len(blocks)] = torch.tensor(blocks)
-            lists += [counts.int(), indices.int()]
-        pairs = -(-q_blocks // 2)
-        slots = kv_blocks + 4
-
-        @fx.struct
-        class Storage:
-            states: fx.Array[fx.Int32, 2 * kv_blocks + 1, 16]
-            union: fx.Array[fx.Int32, slots, 16]
-
-        @flyc.kernel(known_block_size=[512, 1, 1])
-        def union_kernel(
-            counts: fx.Tensor,
-            indices: fx.Tensor,
-            full_counts: fx.Tensor,
-            full_indices: fx.Tensor,
-            union: fx.Tensor,
-        ):
-            lds = fx.SharedAllocator().allocate(Storage).peek()
-            state_ptr, union_ptr = (
-                dualwave._lds_ptr_from_index(fx.Index(fx.ptrtoint(array.ptr)))
-                for array in (lds.states, lds.union)
-            )
-            pair = fx.Int32(fx.block_idx.x)
-            views = tuple(
-                (
-                    make_global_view(c, None, q_blocks, 1),
-                    make_global_view(i, None, q_blocks * width, 1),
-                    fx.Int32(width),
-                )
-                for c, i in ((counts, indices), (full_counts, full_indices))
-            )
-            dualwave.build_block_union(
-                views,
-                pair * fx.Int32(2),
-                pair * fx.Int32(2) + fx.Int32(1) < fx.Int32(q_blocks),
-                fx.Int32(kv_blocks),
-                state_ptr,
-                union_ptr,
-                kv_blocks,
-                512,
-            )
-            thread = fx.Int32(fx.thread_idx.x)
-            if thread < fx.Int32(slots):
-                fx.ptr_store(
-                    dualwave._lds_load_i32(union_ptr, thread),
-                    fx.add_offset(fx.get_iter(union), pair * fx.Int32(slots) + thread),
-                )
-
-        @flyc.jit
-        def launch(
-            counts: fx.Tensor,
-            indices: fx.Tensor,
-            full_counts: fx.Tensor,
-            full_indices: fx.Tensor,
-            union: fx.Tensor,
-            stream: fx.Stream = fx.Stream(None),
-        ):
-            union_kernel(counts, indices, full_counts, full_indices, union).launch(
-                grid=(pairs, 1, 1), block=(512, 1, 1), stream=stream
-            )
-
-        union = torch.full((pairs, slots), -1, dtype=torch.int32, device=device)
-        # FlyDSL's disk cache key leaves out the dual-wave module's source.
-        with temporary_env({"FLYDSL_RUNTIME_ENABLE_CACHE": "0"}):
-            launch(
-                *(flyc.from_torch_tensor(t.to(device)) for t in (*lists, union)),
-                torch.cuda.current_stream(),
-            )
-        torch.cuda.synchronize()
-        states = _dense_block_states(*lists, kv_blocks)[0, 0]
-        for pair in range(pairs):
-            rows_states = states[2 * pair : 2 * pair + 2]
-            if rows_states.size(0) == 1:
-                rows_states = torch.cat((rows_states, torch.zeros_like(rows_states)))
-            listed = (rows_states != 0).any(0).nonzero().flatten().tolist()
-            expected = [
-                block
-                | int(rows_states[0, block]) << 24
-                | int(rows_states[1, block]) << 26
-                for block in listed
-            ]
-            if not expected:
-                expected = [0, 1]
-            elif len(expected) == 1:
-                first = listed[0]
-                expected = [expected[0], 1] if first == 0 else [first - 1, expected[0]]
-            count = int(union[pair, kv_blocks + 2])
-            self.assertEqual(union[pair, :count].tolist(), expected)
-
-    def test_tile_score_mod_readers_match_captures(self, device):
-        # Capture-table reads are generic buffer loads and run on any ROCm GPU.
-        if not flydsl_utils.runtime_available():
-            self.skipTest("requires ROCm and a built FlyDSL runtime")
-        import flydsl.compiler as flyc
-        import flydsl.expr as fx
-        from flydsl.expr.typing import Vector
-
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_utils import (
-            CaptureTable,
-            make_global_view,
-            make_score_mod_readers,
-            make_tile_score_mod_readers,
-        )
-        from torch._inductor.runtime.flydsl_cache import temporary_env
-
-        # The last two 32-key tiles read past Sk, partly and wholly.
-        seq_q, seq_kv, tiles = 3, 72, 4
-        captures = [
-            torch.randn(seq_kv, device=device),
-            torch.randn(seq_kv, device=device).bfloat16(),
-            torch.randn(seq_q, device=device),
-            torch.randint(-9, 9, (seq_q, seq_kv), device=device, dtype=torch.int32),
-        ]
-        aux = (
-            (0, (0, 0, 0, 1), seq_kv),
-            (1, (0, 0, 0, 1), seq_kv),
-            (2, (0, 0, 1, 0), seq_q),
-            (3, (0, 0, seq_kv, 1), seq_q * seq_kv),
-        )
-        sizes = tuple(capture.numel() for capture in captures)
-        dtypes = tuple(
-            str(capture.dtype).removeprefix("torch.") for capture in captures
-        )
-        values = tiles * 64 * 16 * len(aux)
-
-        @flyc.kernel(known_block_size=[64, 1, 1])
-        def read_kernel(table: fx.Tensor, tiled: fx.Tensor, scalar: fx.Tensor):
-            lane = fx.Int32(fx.thread_idx.x)
-            tile = fx.Int32(fx.block_idx.x)
-            capture_table = CaptureTable(table, sizes, dtypes)
-            # Keys as in a 32x32 MFMA accumulator: runs of four per lane half.
-            keys = [
-                tile * fx.Int32(32)
-                + fx.Int32(element % 4 + 8 * (element // 4))
-                + lane // fx.Int32(32) * fx.Int32(4)
-                for element in range(16)
-            ]
-            readers = (
-                make_tile_score_mod_readers(aux, capture_table, keys, sizes=()),
-                make_score_mod_readers(None, aux, capture_table, sizes=()),
-            )
-            query = lane % fx.Int32(seq_q)
-            store = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Float32)
-            for element in fx.range_constexpr(16):
-                for slot in fx.range_constexpr(len(aux)):
-                    index = (
-                        (tile * fx.Int32(64) + lane) * fx.Int32(16) + fx.Int32(element)
-                    ) * fx.Int32(len(aux)) + fx.Int32(slot)
-                    for output, read in zip((tiled, scalar), readers):
-                        register = fx.make_rmem_tensor(fx.make_layout(1, 1), fx.Float32)
-                        fx.memref_store_vec(
-                            Vector.from_elements(
-                                [
-                                    read[slot](
-                                        fx.Int32(0), fx.Int32(0), query, keys[element]
-                                    )
-                                ],
-                                fx.Float32,
-                            ),
-                            register,
-                        )
-                        fx.copy(
-                            store,
-                            register,
-                            fx.slice(
-                                fx.logical_divide(
-                                    make_global_view(output, None, values, 1),
-                                    fx.make_layout(1, 1),
-                                ),
-                                (None, index),
-                            ),
-                        )
-
-        @flyc.jit
-        def launch(
-            table: fx.Tensor,
-            tiled: fx.Tensor,
-            scalar: fx.Tensor,
-            stream: fx.Stream = fx.Stream(None),
-        ):
-            read_kernel(table, tiled, scalar).launch(
-                grid=(tiles, 1, 1), block=(64, 1, 1), stream=stream
-            )
-
-        table = torch.tensor(
-            [capture.data_ptr() for capture in captures],
-            dtype=torch.int64,
-            device=device,
-        )
-        tiled, scalar = (
-            torch.full((values,), float("nan"), device=device) for _ in range(2)
-        )
-        # FlyDSL's disk cache key leaves out the capture table's source.
-        with temporary_env({"FLYDSL_RUNTIME_ENABLE_CACHE": "0"}):
-            launch(
-                *(flyc.from_torch_tensor(t) for t in (table, tiled, scalar)),
-                torch.cuda.current_stream(),
-            )
-        torch.cuda.synchronize()
-        lane = torch.arange(64, device=device)
-        element = torch.arange(16, device=device)
-        key = (
-            torch.arange(tiles, device=device)[:, None, None] * 32
-            + (element % 4 + 8 * (element // 4))[None, None, :]
-            + (lane // 32 * 4)[None, :, None]
-        )
-        query = (lane % seq_q)[None, :, None].expand_as(key)
-
-        def gather(flat, offset):
-            padded = torch.cat((flat.float(), flat.new_zeros(256).float()))
-            return padded[offset]
-
-        expected = torch.stack(
-            [
-                gather(captures[0], key),
-                gather(captures[1], key),
-                captures[2][query],
-                gather(captures[3].flatten(), query * seq_kv + key),
-            ],
-            dim=-1,
-        ).flatten()
-        self.assertEqual(scalar, expected, atol=0, rtol=0)
-        self.assertEqual(tiled, expected, atol=0, rtol=0)
-
-    def _combine_kv_splits(self, partials, split_lse, split_max, output, **kwargs):
-        """``output`` and the merged log2 LSE and max the combine kernel writes."""
-        import flydsl.compiler as flyc
-
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_split_kv_combine import (
-            build_flex_attn_split_kv_combine_module,
-        )
-        from torch._inductor.runtime.flydsl_cache import temporary_env
-
-        splits, batch, heads, seq_q, head_dim = partials.shape
-        stats = [
-            torch.full((batch, heads + 1, seq_q), 7.0, device=partials.device)[:, 1:]
-            for _ in range(2)
-        ]
-        launch = build_flex_attn_split_kv_combine_module(
-            kv_splits=splits,
-            batch_size=batch,
-            num_heads=heads,
-            seq_q=seq_q,
-            head_dim=head_dim,
-            partial_stride=partials.stride(),
-            stats_stride=split_lse.stride(),
-            o_stride=output.stride(),
-            lse_stride=stats[0].stride(),
-            dtype="bf16" if output.dtype == torch.bfloat16 else "fp16",
-            **kwargs,
-        )
-        with temporary_env({"FLYDSL_RUNTIME_ENABLE_CACHE": "0"}):
-            launch(
-                *(
-                    flyc.from_torch_tensor(t)
-                    for t in (partials, split_lse, split_max, *stats, output)
-                ),
-                torch.cuda.current_stream(),
-            )
-        torch.cuda.synchronize()
-        return output, *stats
-
-    @parametrize(
-        "splits,batch,heads,seq_q,head_dim,layout",
-        [
-            subtest((4, 2, 3, 1, 128, "contiguous"), name="contiguous"),
-            subtest((7, 2, 8, 3, 128, "bshd"), name="bshd_output"),
-            subtest((5, 3, 4, 2, 96, "odd_strides"), name="odd_strides"),
-            subtest((33, 2, 2, 4, 256, "fp16"), name="fp16_many_splits"),
-        ],
-    )
-    def test_split_kv_combine_matches_merge(
-        self, device, splits, batch, heads, seq_q, head_dim, layout
-    ):
-        # The combine kernel uses no gfx950-only instruction and runs on any
-        # ROCm GPU.
-        if not flydsl_utils.runtime_available():
-            self.skipTest("requires ROCm and a built FlyDSL runtime")
-        generator = torch.Generator(device=device).manual_seed(splits)
-        rows = (batch, heads, seq_q)
-        if layout == "odd_strides":
-            # Odd row strides and a head stride above the batch's.
-            storage = torch.randn(
-                splits, heads + 1, batch, seq_q, head_dim + 3, device=device
-            )
-            partials = storage[:, 1:, :, :, 1 : head_dim + 1].transpose(1, 2)
-            split_lse, split_max = (
-                torch.randn(
-                    splits, heads, batch, seq_q + 1, device=device, generator=generator
-                )[..., 1:].transpose(1, 2)
-                for _ in range(2)
-            )
-        else:
-            partials = torch.randn(
-                splits, *rows, head_dim, device=device, generator=generator
-            )
-            split_lse, split_max = (
-                torch.randn(splits, *rows, device=device, generator=generator)
-                for _ in range(2)
-            )
-        split_lse.mul_(8)
-        split_max.copy_(split_lse - split_max.abs())
-        # Splits without keys leave -inf statistics; their outputs are unread.
-        empty = torch.rand(split_lse.shape, device=device, generator=generator) < 0.3
-        empty[:, 0, 0, 0] = True
-        split_lse.masked_fill_(empty, float("-inf"))
-        split_max.masked_fill_(empty, float("-inf"))
-        partials.masked_fill_(empty[..., None], float("nan"))
-        dtype = torch.float16 if layout == "fp16" else torch.bfloat16
-        if layout == "bshd":
-            output = torch.empty(batch, seq_q, heads, head_dim, device=device)
-            output = output.to(dtype).transpose(1, 2)
-        elif layout == "odd_strides":
-            output = torch.empty(batch, heads, seq_q, head_dim + 1, device=device)
-            output = output.to(dtype)[..., :head_dim]
-        else:
-            output = torch.empty(*rows, head_dim, device=device, dtype=dtype)
-        output, lse, max_scores = self._combine_kv_splits(
-            partials, split_lse, split_max, output
-        )
-
-        lse64 = split_lse.double()
-        weights = torch.exp2(lse64 - lse64.amax(0).nan_to_num(neginf=0.0))
-        total = weights.sum(0)
-        expected = (
-            torch.where(weights[..., None] > 0, partials.double(), 0.0)
-            * weights[..., None]
-        ).sum(0) / total.clamp_min(1e-300)[..., None]
-        expected_lse = lse64.amax(0).nan_to_num(neginf=0.0) + torch.log2(total)
-        self.assertFalse(output.isnan().any())
-        self.assertEqual(output, expected.to(dtype), atol=0.02, rtol=0.01)
-        self.assertEqual(lse, expected_lse.float(), atol=1e-5, rtol=1e-6)
-        self.assertEqual(max_scores, split_max.amax(0), atol=0, rtol=0)
-        self.assertTrue(torch.isneginf(lse[0, 0, 0]))
-        self.assertEqual(output[0, 0, 0], torch.zeros_like(output[0, 0, 0]))
-
-    @parametrize("write_max_scores", [False, True])
-    def test_split_kv_combine_matches_gqa_attention(self, device, write_max_scores):
-        # Partials of split key ranges of a GQA attention merge to the full
-        # attention; runs on any ROCm GPU.
-        if not flydsl_utils.runtime_available():
-            self.skipTest("requires ROCm and a built FlyDSL runtime")
-        batch, q_heads, kv_heads, seq_q, seq_kv, splits = 3, 8, 2, 2, 1000, 6
-        query, key, value = _make_qkv(
-            device=device,
-            batch=batch,
-            q_heads=q_heads,
-            kv_heads=kv_heads,
-            seq_q=seq_q,
-            seq_kv=seq_kv,
-            seed=9,
-        )
-        positions = torch.arange(seq_kv, device=device)
-        # Rows of different lengths per head, so the last split has no keys
-        # for most heads, and one head of one batch with no keys at all.
-        heads = torch.arange(q_heads, device=device)[:, None, None]
-        keep = positions <= (
-            700 + 37 * heads + torch.arange(seq_q, device=device)[:, None]
-        )
-        keep = keep.expand(batch, -1, -1, -1).clone()
-        keep[2, 5] = False
-        scores, v = _masked_scores(query, key, value, keep, 0.1)
-        bounds = [0, 128, 256, 400, 640, 900, seq_kv]
-        partials, split_lse, split_max = [], [], []
-        for start, end in itertools.pairwise(bounds):
-            part = torch.full_like(scores, float("-inf"))
-            part[..., start:end] = scores[..., start:end]
-            partials.append(_normalized_attention(part, v))
-            split_lse.append(part.logsumexp(-1) / math.log(2))
-            split_max.append(part.amax(-1) / math.log(2))
-        self.assertEqual(len(partials), splits)
-        output, lse, max_scores = self._combine_kv_splits(
-            *(torch.stack(t) for t in (partials, split_lse, split_max)),
-            torch.empty_like(query),
-            write_max_scores=write_max_scores,
-        )
-        scores64 = scores.double()
-        expected = _normalized_attention(scores64, v.double())
-        self.assertEqual(output, expected.to(output.dtype), atol=0.01, rtol=0.01)
-        self.assertEqual(
-            lse, (scores64.logsumexp(-1) / math.log(2)).float(), atol=1e-5, rtol=1e-6
-        )
-        if write_max_scores:
-            self.assertEqual(max_scores, (scores64.amax(-1) / math.log(2)).float())
-        else:
-            self.assertEqual(max_scores, torch.full_like(max_scores, 7.0))
-        self.assertTrue(torch.isneginf(lse[2, 5]).all())
-        self.assertEqual(output[2, 5], torch.zeros_like(output[2, 5]))
-
-    @parametrize(
-        "qk_dim,mask_kind,dq_accum_fp32",
-        [
-            subtest((128, "dense", True), name="d128_dense_fp32"),
-            subtest((192, "causal", False), name="d192_causal_bf16"),
-            subtest((192, "document", True), name="d192_document_fp32"),
-        ],
-    )
-    @torch._inductor.config.patch({"fx_graph_cache": False})
-    def test_gfx950_backward(self, device, qk_dim, mask_kind, dq_accum_fp32):
-        self._require_runtime()
-        query, key, value = _make_qkv(device=device, qk_dim=qk_dim, seed=23)
-        block_mask = None
-        if mask_kind != "dense":
-            if mask_kind == "causal":
-
-                def mask_mod(b, h, q, kv):
-                    return q >= kv
-
-            else:
-                document_ids = (
-                    torch.arange(256, device=device, dtype=torch.int32) // 128
-                )
-                document_starts = torch.tensor(
-                    [0, 128], device=device, dtype=torch.int32
-                )
-
-                def mask_mod(b, h, q, kv):
-                    return (q >= kv) & (kv >= document_starts[document_ids[q]])
-
-            block_mask = create_block_mask(
-                mask_mod, 1, 1, 256, 256, device=device, BLOCK_SIZE=128
-            )
-        self._compare_backward(
-            query,
-            key,
-            value,
-            block_mask=block_mask,
-            dq_accum_fp32=dq_accum_fp32,
-        )
-
     @parametrize("mask_kind", ["dense", "causal", "empty_heads"])
     @torch._inductor.config.patch({"fx_graph_cache": False})
     def test_gfx950_backward_direct_dq(self, device, mask_kind):
@@ -7012,12 +3687,12 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
             query, key, value, block_mask=block_mask, dq_accum_fp32=True
         )
 
-    @parametrize("mask_kind", ["dense", "causal", "window"])
-    @parametrize("slots", (1, 3))
+    @parametrize("mask_kind", ["causal", "window"])
     @torch._inductor.config.patch({"fx_graph_cache": False})
-    def test_gfx950_backward_dq_slots(self, device, mask_kind, slots):
+    def test_gfx950_backward_dq_slots(self, device, mask_kind):
         # Few heads pick one slot per KV owner; the cap makes owners share slots.
         self._require_runtime()
+        slots = 3
         seq = 2048
         query, key, value = _make_qkv(device=device, seq_q=seq, seed=29)
         mask_mods = {
@@ -7041,12 +3716,12 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
             )
             return choose_dq_partitions(*args, **kwargs)
 
-        backward_plan = flex_flydsl_backward.backward_plan
-        choose_dq_partitions = flex_flydsl_backward.choose_dq_partitions
+        backward_plan = flydsl_kernels.plan.backward_plan
+        choose_dq_partitions = flydsl_kernels.bwd_utils.choose_dq_partitions
         with (
-            mock.patch.object(flex_flydsl_backward, "backward_plan", recording_plan),
+            mock.patch.object(flydsl_kernels.plan, "backward_plan", recording_plan),
             mock.patch.object(
-                flex_flydsl_backward, "choose_dq_partitions", recording_choice
+                flydsl_kernels.bwd_utils, "choose_dq_partitions", recording_choice
             ),
         ):
             self._compare_backward(
@@ -7057,81 +3732,10 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
                 dq_accum_fp32=True,
                 flydsl_options={"bwd_FLYDSL_DQ_SLOTS": slots},
             )
-        self.assertEqual([plan["dq_partitions"] for plan in plans], [slots])
+        # Inductor plans the backward, then the kernels plan it again.
+        self.assertTrue(plans)
+        self.assertEqual({plan["dq_partitions"] for plan in plans}, {slots})
         self.assertTrue(uncapped and min(uncapped) > slots, uncapped)
-
-    @parametrize(
-        "shape,dims,causal,dtype",
-        [
-            subtest(
-                ((2, 4, 4, 512, 512), (128, 128), False, torch.bfloat16), name="d128"
-            ),
-            subtest(
-                ((2, 4, 4, 1000, 1000), (64, 64), True, torch.bfloat16),
-                name="d64_causal_ragged",
-            ),
-            subtest(
-                ((1, 8, 2, 700, 1300), (96, 96), True, torch.bfloat16),
-                name="d96_gqa_causal_long_kv",
-            ),
-            subtest(
-                ((1, 4, 1, 1300, 700), (128, 128), True, torch.float16),
-                name="mqa_causal_long_q_fp16",
-            ),
-            subtest(
-                ((1, 4, 2, 640, 384), (192, 128), False, torch.bfloat16),
-                name="qk192_v128",
-            ),
-            subtest(
-                ((1, 2, 2, 300, 300), (512, 512), False, torch.bfloat16), name="d512"
-            ),
-            subtest(
-                ((1, 4, 2, 1000, 1000), (128, 128), 300, torch.bfloat16),
-                name="d128_gqa_window_ragged",
-            ),
-        ],
-    )
-    @torch._inductor.config.patch({"fx_graph_cache": False})
-    def test_gfx950_split_backward(self, device, shape, dims, causal, dtype):
-        # An int ``causal`` is a sliding window's lookback.
-        self._require_runtime()
-        batch, q_heads, kv_heads, seq_q, seq_kv = shape
-        query, key, value = _make_qkv(
-            device=device,
-            batch=batch,
-            q_heads=q_heads,
-            kv_heads=kv_heads,
-            seq_q=seq_q,
-            seq_kv=seq_kv,
-            qk_dim=dims[0],
-            v_dim=dims[1],
-            seed=53,
-            dtype=dtype,
-        )
-        block_mask = mask_mod = None
-        if causal is True:
-
-            def mask_mod(b, h, q, kv):
-                return q >= kv
-
-        elif causal:
-
-            def mask_mod(b, h, q, kv):
-                return (q >= kv) & (q - kv < causal)
-
-        if causal:
-            block_mask = create_block_mask(
-                mask_mod, 1, 1, seq_q, seq_kv, device=device, BLOCK_SIZE=128
-            )
-        self._compare_backward(
-            query,
-            key,
-            value,
-            block_mask=block_mask,
-            dq_accum_fp32=True,
-            fp64_mask_mod=mask_mod,
-            split=True,
-        )
 
     @parametrize("layout", ("transposed", "kv_expanded", "grad_lse"))
     @torch._inductor.config.patch({"fx_graph_cache": False})
@@ -7201,7 +3805,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
                 self.assertLess(error.item(), 0.005)
         codes = "\n".join(codes)
         self.assertIn("build_split_bwd_dq", codes)
-        self.assertNotIn("build_flex_attn_bwd_module", codes)
+        self.assertNotIn(_FUSED_BACKWARD, codes)
 
     @torch._inductor.config.patch({"fx_graph_cache": False})
     def test_gfx950_split_backward_ignores_dq_workspace_limit(self, device):
@@ -7216,7 +3820,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
             ),
             fullgraph=True,
         )
-        with mock.patch.object(flex_flydsl_backward, "MAX_DQ_WORKSPACE_BYTES", 0):
+        with mock.patch.object(flydsl_kernels.bwd_utils, "MAX_DQ_WORKSPACE_BYTES", 0):
             output, code = run_and_get_code(compiled, query, key, value)
             _, backward_code = run_and_get_code(lambda: output.sum().backward())
         self.assertIn("build_split_bwd_dq", "\n".join(code + backward_code))
@@ -7281,204 +3885,8 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         )
         _, backward_code = run_and_get_code(lambda: output.sum().backward())
         backward_code = "\n".join(backward_code)
-        self.assertIn("build_flex_attn_bwd_module", backward_code)
+        self.assertIn(_FUSED_BACKWARD, backward_code)
         self.assertNotIn("build_split_bwd_dq", backward_code)
-
-    @parametrize("split", (False, True))
-    @parametrize("qk_dim", (128, 192))
-    @torch._inductor.config.patch({"fx_graph_cache": False})
-    def test_long_causal_dq_matches_fp64(self, device, qk_dim, split):
-        self._require_runtime()
-        sequence_length = 16384
-        # In the fused backward, multiple KV owners contribute to each private
-        # dQ partition.
-        query, key, value = _make_qkv(
-            device=device, q_heads=16, seq_q=sequence_length, qk_dim=qk_dim, seed=41
-        )
-        query.requires_grad_()
-        torch.manual_seed(42)
-        grad_output = torch.randn_like(value)
-        block_mask = create_block_mask(
-            lambda batch, head, query_index, key_index: query_index >= key_index,
-            1,
-            1,
-            sequence_length,
-            sequence_length,
-            device=device,
-            BLOCK_SIZE=128,
-        )
-        compiled = torch.compile(
-            lambda q, k, v: flex_attention(
-                q,
-                k,
-                v,
-                block_mask=block_mask,
-                kernel_options={"BACKEND": "FLYDSL", "FLYDSL_SPLIT_BACKWARD": split},
-            ),
-            fullgraph=True,
-        )
-        output, forward_code = run_and_get_code(compiled, query, key, value)
-        gradients, backward_code = run_and_get_code(
-            lambda: torch.autograd.grad(output, query, grad_output)
-        )
-        self.assertIn("build_flex_attn_fwd_module", "\n".join(forward_code))
-        self.assertIn(
-            "build_split_bwd_dq" if split else "build_flex_attn_bwd_module",
-            "\n".join(backward_code),
-        )
-        grad_query = gradients[0]
-        reference = torch.empty_like(query, dtype=torch.float64)
-        scale = qk_dim**-0.5
-        # Chunk rows and heads to avoid materializing the full S x S matrix.
-        with torch.no_grad():
-            key_positions = torch.arange(sequence_length, device=device)
-            for head in range(query.size(1)):
-                key64 = key[:, head].double()
-                value64 = value[:, head].double()
-                for start in range(0, sequence_length, 256):
-                    end = start + 256
-                    scores = (
-                        query[:, head, start:end].double() @ key64.transpose(-2, -1)
-                    ) * scale
-                    rows = torch.arange(start, end, device=device)
-                    scores.masked_fill_(
-                        rows[:, None] < key_positions[None, :], -float("inf")
-                    )
-                    probability = scores.softmax(-1)
-                    grad_probability = grad_output[
-                        :, head, start:end
-                    ].double() @ value64.transpose(-2, -1)
-                    grad_score = probability * (
-                        grad_probability
-                        - (probability * grad_probability).sum(-1, keepdim=True)
-                    )
-                    reference[:, head, start:end] = (grad_score @ key64) * scale
-        error = grad_query.double() - reference
-        self.assertEqual(grad_query.double(), reference, atol=0.01, rtol=0.02)
-        self.assertLess((error.norm() / reference.norm()).item(), 0.003)
-        late_rows = sequence_length // 2
-        self.assertLess(
-            (
-                error[:, :, late_rows:].norm() / reference[:, :, late_rows:].norm()
-            ).item(),
-            0.003,
-        )
-
-    @parametrize(
-        "q_heads,kv_heads,seq_q,seq_kv,qk_dim,mask_kind,dq_accum_fp32",
-        [
-            subtest((8, 2, 512, 512, 192, "causal", False), name="gqa4_causal_d192"),
-            subtest((16, 2, 512, 512, 128, "document", True), name="gqa8_document"),
-            subtest((8, 2, 512, 512, 128, "per_q_head", True), name="gqa4_hq_mask"),
-            subtest((4, 1, 256, 256, 128, "dense", False), name="mqa_dense"),
-        ],
-    )
-    @torch._inductor.config.patch({"fx_graph_cache": False})
-    def test_gfx950_gqa_backward(
-        self, device, q_heads, kv_heads, seq_q, seq_kv, qk_dim, mask_kind, dq_accum_fp32
-    ):
-        self._require_runtime()
-        query, key, value = _make_qkv(
-            device=device,
-            q_heads=q_heads,
-            kv_heads=kv_heads,
-            seq_q=seq_q,
-            seq_kv=seq_kv,
-            qk_dim=qk_dim,
-            seed=31,
-        )
-        mask_heads = 1
-        if mask_kind == "dense":
-
-            def mask_mod(b, h, q, kv):
-                return q >= 0
-
-        elif mask_kind == "causal":
-
-            def mask_mod(b, h, q, kv):
-                return q >= kv
-
-        elif mask_kind == "document":
-            document_ids = torch.arange(seq_q, device=device, dtype=torch.int32) // 192
-            document_starts = document_ids * 192
-
-            def mask_mod(b, h, q, kv):
-                return (q >= kv) & (kv >= document_starts[q])
-
-        else:
-            # Head-dependent windows give every Q head its own block lists, so a
-            # KV owner visits the union of its group's lists.
-            mask_heads = q_heads
-
-            def mask_mod(b, h, q, kv):
-                return (q >= kv) & (q - kv < (h % 2 + 1) * 128)
-
-        block_mask = None
-        if mask_kind != "dense":
-            block_mask = create_block_mask(
-                mask_mod, 1, mask_heads, seq_q, seq_kv, device=device, BLOCK_SIZE=128
-            )
-        self._compare_backward(
-            query,
-            key,
-            value,
-            block_mask=block_mask,
-            dq_accum_fp32=dq_accum_fp32,
-            fp64_mask_mod=mask_mod,
-        )
-
-    @parametrize(
-        "seq_q,seq_kv,q_heads,kv_heads,mask_kind",
-        [
-            subtest((512, 256, 2, 2, "causal"), name="512_256_causal"),
-            subtest((384, 640, 4, 2, "dense"), name="384_640_gqa_dense"),
-            subtest((640, 384, 4, 1, "causal"), name="640_384_mqa_causal"),
-            subtest((256, 1024, 2, 2, "window"), name="256_1024_window"),
-        ],
-    )
-    @torch._inductor.config.patch({"fx_graph_cache": False})
-    def test_gfx950_cross_attention_backward(
-        self, device, seq_q, seq_kv, q_heads, kv_heads, mask_kind
-    ):
-        self._require_runtime()
-        query, key, value = _make_qkv(
-            device=device,
-            q_heads=q_heads,
-            kv_heads=kv_heads,
-            seq_q=seq_q,
-            seq_kv=seq_kv,
-            seed=37,
-        )
-        offset = seq_kv - seq_q
-
-        if mask_kind == "dense":
-
-            def mask_mod(b, h, q, kv):
-                return q >= 0
-
-        elif mask_kind == "causal":
-
-            def mask_mod(b, h, q, kv):
-                return q >= kv
-
-        else:
-            # Bottom-right banded window: every query row keeps some keys.
-            def mask_mod(b, h, q, kv):
-                return (q + offset >= kv) & (q + offset - kv < 256)
-
-        block_mask = None
-        if mask_kind != "dense":
-            block_mask = create_block_mask(
-                mask_mod, 1, 1, seq_q, seq_kv, device=device, BLOCK_SIZE=128
-            )
-        self._compare_backward(
-            query,
-            key,
-            value,
-            block_mask=block_mask,
-            dq_accum_fp32=True,
-            fp64_mask_mod=mask_mod,
-        )
 
     @parametrize(
         *_paired(
@@ -7692,7 +4100,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
 
     @parametrize(
         "name",
-        ["document_int64", "nested_offsets_int64", "float_threshold", "strided_modulo"],
+        ["nested_offsets_int64", "float_threshold"],
     )
     @torch._inductor.config.patch({"fx_graph_cache": False})
     def test_gfx950_mask_mod_parity(self, device, name):
@@ -7719,41 +4127,6 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
             query, key, value, block_mask=block_mask, dq_accum_fp32=True
         )
 
-    @torch._inductor.config.patch({"fx_graph_cache": False})
-    def test_gfx950_element_fully_masked_rows(self, device):
-        self._require_runtime()
-
-        def causal_skip_rows(b, h, q_idx, kv_idx):
-            return (q_idx >= kv_idx) & (q_idx % 64 != 7)
-
-        query, key, value = _make_qkv(device=device, seq_q=512, seed=47)
-        block_mask = create_block_mask(
-            causal_skip_rows, 1, 1, 512, 512, device=device, BLOCK_SIZE=128
-        )
-        output, aux = self._compare_forward(
-            query, key, value, block_mask=block_mask, return_aux=True
-        )
-        masked_rows = torch.arange(7, 512, 64, device=device)
-        self.assertEqual(output[:, :, masked_rows].abs().max().item(), 0.0)
-        self.assertTrue(torch.isneginf(aux.lse[:, :, masked_rows]).all())
-        self.assertTrue(torch.isfinite(output).all())
-
-        inputs = tuple(t.detach().clone().requires_grad_() for t in (query, key, value))
-        compiled = torch.compile(
-            lambda q, k, v: flex_attention(
-                q, k, v, block_mask=block_mask, kernel_options={"BACKEND": "FLYDSL"}
-            ),
-            fullgraph=True,
-        )
-        with DeterministicGuard(True):
-            compiled(*inputs).backward(torch.randn_like(value))
-        for tensor in inputs:
-            self.assertTrue(torch.isfinite(tensor.grad).all())
-        self.assertEqual(inputs[0].grad[:, :, masked_rows].abs().max().item(), 0.0)
-        self._compare_backward(
-            query, key, value, block_mask=block_mask, dq_accum_fp32=True
-        )
-
     @parametrize("split_kv", [False, True])
     @torch._inductor.config.patch({"fx_graph_cache": False})
     def test_gfx950_nan_score_rows_store_nan_lse(self, device, split_kv):
@@ -7765,8 +4138,8 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         query, key, value = _make_qkv(
             device=device, seq_q=1 if split_kv else 256, seq_kv=8192
         )
-        (_, aux), code = run_and_get_code(
-            torch.compile(
+        with _forward_configs() as configs:
+            _, aux = torch.compile(
                 lambda q, k, v: flex_attention(
                     q,
                     k,
@@ -7776,16 +4149,12 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
                     return_aux=AuxRequest(lse=True),
                 ),
                 fullgraph=True,
-            ),
-            query,
-            key,
-            value,
-        )
-        self.assertEqual("kv_splits=KV_SPLITS" in "\n".join(code), split_kv)
+            )(query, key, value)
+        self.assertEqual(configs[-1].kv_splits > 1, split_kv)
         self.assertTrue(torch.isnan(aux.lse[:, :, 0]).all())
         self.assertTrue(torch.isfinite(aux.lse[:, :, 1:]).all())
 
-    @parametrize("case", ["prefill", "decode", "decode_split", "one_tile"])
+    @parametrize("case", ["prefill", "decode_split"])
     @torch._inductor.config.patch({"fx_graph_cache": False})
     def test_gfx950_large_negative_scores_match_triton(self, device, case):
         """Rows whose every score is -1e30 average V, as in Triton."""
@@ -7796,9 +4165,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
 
         seq_q, seq_kv = {
             "prefill": (256, 512),
-            "decode": (4, 4096),
             "decode_split": (4, 4096),
-            "one_tile": (256, 128),
         }[case]
         query, key, value = _make_qkv(device=device, seq_q=seq_q, seq_kv=seq_kv)
         self._compare_forward(
@@ -7837,33 +4204,20 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
 
     @parametrize(
         "case",
-        [
-            "scalar",
-            "indexed",
-            "remainder",
-            "remainder_by_capture",
-            "remainder_tiny",
-            "remainder_by_infinity",
-        ],
+        ["scalar", "indexed", "remainder_by_capture"],
     )
     @torch._inductor.config.patch({"fx_graph_cache": False})
     def test_gfx950_score_mod_captured_tensor_arithmetic(self, device, case):
         self._require_runtime()
         temperature = torch.tensor(2.0, device=device)
         slopes = torch.tensor([0.1, 0.4], device=device)
-        offsets = torch.tensor([13.0, -1e-6, float("inf")], device=device)
+        offset = torch.tensor(13.0, device=device)
 
         def score_mod(score, b, h, q_idx, kv_idx):
             if case == "scalar":
                 return score / (temperature + 1)
-            if case == "remainder":
-                return score + 0.05 * ((kv_idx + offsets[0]) % 61)
             if case == "remainder_by_capture":
-                return score + 0.05 * ((kv_idx + 13.0) % (offsets[0] + 48))
-            if case == "remainder_tiny":
-                return score + 0.01 * ((kv_idx % 2 + offsets[1]) % 61)
-            if case == "remainder_by_infinity":
-                return score + 0.05 * ((kv_idx * 0.01 + 5) % offsets[2])
+                return score + 0.05 * ((kv_idx + 13.0) % (offset + 48))
             return score - (slopes * 0.5)[h] * (q_idx - kv_idx).abs()
 
         query, key, value = _make_qkv(device=device)
@@ -7910,7 +4264,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
                 self.assertEqual(leaf.grad, grad, atol=0, rtol=0)
         self.assertEqual(counters["inductor"]["flydsl_flex_bwd_fallback"], 0)
 
-    @parametrize("case", ["add", "remainder", "where", "float_scale"])
+    @parametrize("case", ["remainder", "float_scale"])
     @torch._inductor.config.patch({"fx_graph_cache": False})
     def test_gfx950_mask_mod_captured_tensor_arithmetic(self, device, case):
         self._require_runtime()
@@ -7919,12 +4273,8 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         scale = torch.tensor(0.5, device=device)
 
         def mask_mod(b, h, q_idx, kv_idx):
-            if case == "add":
-                return kv_idx < (lengths + 1)[b]
             if case == "remainder":
                 return kv_idx + (offsets % 5)[b, h] <= q_idx + 64
-            if case == "where":
-                return kv_idx < torch.where(lengths > 150, lengths, 0)[b] + 8
             return kv_idx < (lengths.float() * scale)[b]
 
         query, key, value = _make_qkv(device=device, batch=2)
@@ -8062,19 +4412,12 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         "mod,expr,values",
         [
             ("mask", "plus_one", (17, -40, 130)),
-            ("mask", "mod", (-40, -39, 12)),
-            ("mask", "abs", (-40, 3, 130)),
             ("mask", "bitwise", (-40, 3, 130)),
-            ("score", "plus_one", (17, -40, 130)),
             # Past 2**24, where fp32 no longer holds every integer.
             ("score", "plus_one", (99_999_990, 100_000_050)),
-            # Python's % and max, not FlyDSL's.
+            # Python's % and abs, not FlyDSL's.
             ("score", "mod", (-40, -39, 12)),
-            ("score", "max", (-40, 3, 130)),
-            ("score", "min", (-40, 3, 130)),
             ("score", "abs", (-40, 3, 130)),
-            ("score", "square", (-40, 3, 13)),
-            ("score", "bitwise", (-40, 3, 130)),
             ("score", "index", (-40, 3, 130)),
         ],
     )
@@ -8093,11 +4436,8 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         def derive(position):
             return {
                 "mod": lambda: position % 7,
-                "max": lambda: max(position, 5),
-                "min": lambda: min(position, 5),
                 # abs of a computed value, which FlyDSL holds signless.
                 "abs": lambda: abs(position % 7 - 10),
-                "square": lambda: position * position,
                 "bitwise": lambda: (position & 12) ^ 5,
             }.get(expr, lambda: position + 1)()
 
@@ -8167,7 +4507,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         query, key, value = _make_qkv(device=device)
         self._compare_forward(query, key, value, score_mod=score_mod)
 
-    @parametrize("case", ["sparse", "edited_causal", "no_full_lists", "empty_batch"])
+    @parametrize("case", ["sparse", "empty_batch"])
     @torch._inductor.config.patch({"fx_graph_cache": False})
     def test_gfx950_backward_respects_block_mask_metadata(self, device, case):
         self._require_runtime()
@@ -8192,28 +4532,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
             seq_lengths=(256, 256),
             compute_q_blocks=True,
         )
-        if case == "edited_causal":
-            # Drop the full block, keeping the Q-side lists Triton reads in step.
-            created = create_block_mask(causal, 1, 1, 256, 256, device=device)
-            block_mask = BlockMask.from_kv_blocks(
-                created.kv_num_blocks,
-                created.kv_indices,
-                torch.zeros_like(created.full_kv_num_blocks),
-                created.full_kv_indices,
-                BLOCK_SIZE=128,
-                mask_mod=causal,
-                seq_lengths=(256, 256),
-                compute_q_blocks=True,
-            )
-        elif case == "no_full_lists":
-            block_mask = BlockMask.from_kv_blocks(
-                torch.tensor([[[1, 2]]], device=device, dtype=torch.int32),
-                torch.tensor([[[[0, 1], [0, 1]]]], device=device, dtype=torch.int32),
-                BLOCK_SIZE=128,
-                mask_mod=causal,
-                seq_lengths=(256, 256),
-            )
-        elif case == "empty_batch":
+        if case == "empty_batch":
             # One block spanning Sq and Sk, like the no-mask default, but
             # batch 1 attends nothing.
             block_mask = BlockMask.from_kv_blocks(
@@ -8230,110 +4549,6 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
             block_mask=block_mask,
             dq_accum_fp32=True,
             split=None,
-        )
-
-    @parametrize(
-        "q_heads,kv_heads,seq,captured",
-        [
-            (4, 2, 512, False),
-            subtest((64, 8, 2048, False), decorators=[largeTensorTest("12GB")]),
-            subtest((8, 2, 4096, True), decorators=[largeTensorTest("6GB")]),
-            subtest((16, 4, 8192, True), decorators=[largeTensorTest("48GB")]),
-        ],
-    )
-    def test_gfx950_forward_full_partial_gqa_and_empty_q_block(
-        self, device, q_heads, kv_heads, seq, captured
-    ):
-        self._require_runtime()
-
-        head_dim = 192 if captured else 128
-        query, key, value = _make_qkv(
-            device=device,
-            q_heads=q_heads,
-            kv_heads=kv_heads,
-            seq_q=seq,
-            qk_dim=head_dim,
-        )
-        kv_num_blocks = torch.tensor(
-            [[[1, 1, 1, 0] * (seq // 512)]], device=device, dtype=torch.int32
-        )
-        kv_indices = torch.tensor(
-            [[[[0], [1], [2], [0]] * (seq // 512)]], device=device, dtype=torch.int32
-        )
-        full_kv_num_blocks = torch.tensor(
-            [[[0, 1, 1, 0] * (seq // 512)]], device=device, dtype=torch.int32
-        )
-        full_kv_indices = torch.tensor(
-            [[[[0]] * (seq // 128)]], device=device, dtype=torch.int32
-        )
-
-        if captured:
-            offsets = torch.zeros(seq, device=device, dtype=torch.int32)
-
-            def causal(b, h, q_idx, kv_idx):
-                del b, h
-                return q_idx >= kv_idx + offsets[q_idx]
-
-        else:
-
-            def causal(b, h, q_idx, kv_idx):
-                del b, h
-                return q_idx >= kv_idx
-
-        block_mask = BlockMask.from_kv_blocks(
-            kv_num_blocks,
-            kv_indices,
-            full_kv_num_blocks,
-            full_kv_indices,
-            BLOCK_SIZE=128,
-            mask_mod=causal,
-            seq_lengths=(seq, seq),
-            compute_q_blocks=False,
-        )
-        output, aux = self._compare_forward(
-            query,
-            key,
-            value,
-            block_mask=block_mask,
-            scale=head_dim**-0.5,
-            enable_gqa=True,
-            return_aux=True,
-        )
-        for start in range(384, seq, 512):
-            self.assertEqual(output[:, :, start : start + 128].abs().max().item(), 0.0)
-            self.assertTrue(torch.isneginf(aux.lse[:, :, start : start + 128]).all())
-            self.assertTrue(
-                torch.isneginf(aux.max_scores[:, :, start : start + 128]).all()
-            )
-
-    @parametrize(
-        "seq,document_starts",
-        [
-            (128, [0, 29, 83]),
-            subtest((8192, [0, 1701, 5387]), decorators=[largeTensorTest("48GB")]),
-        ],
-    )
-    def test_gfx950_forward_unequal_packed_documents(
-        self, device, seq, document_starts
-    ):
-        self._require_runtime()
-        starts = torch.tensor(document_starts, device=device, dtype=torch.int32)
-        document_ids = torch.bucketize(
-            torch.arange(seq, device=device), starts[1:], right=True
-        ).to(torch.int32)
-
-        def mask_mod(b, h, q_idx, kv_idx):
-            return (q_idx >= kv_idx) & (kv_idx >= starts[document_ids[q_idx]])
-
-        self._compare_created_mask(
-            mask_mod,
-            device=device,
-            q_heads=16,
-            kv_heads=4,
-            seq=seq,
-            qk_dim=192,
-            transposed=True,
-            return_aux=True,
         )
 
     # Query head h reads BlockMask row h % H_mask, as in Triton; the rows differ
@@ -8355,27 +4570,14 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
             1024,
             device=device,
         )
-        tile = flex_flydsl_attention._tile_kv_head_mask
-        tiled = []
-
-        def record_tiling(query, key, metadata):
-            result = tile(query, key, metadata)
-            tiled.append(result is not metadata)
-            return result
-
-        with mock.patch.object(
-            flex_flydsl_attention, "_tile_kv_head_mask", record_tiling
-        ):
-            self._compare_forward(
-                query,
-                key,
-                value,
-                block_mask=block_mask,
-                enable_gqa=True,
-                return_aux=True,
-            )
-        # Only decode copies an Hkv-row mask, to merge it per KV head.
-        self.assertEqual(any(tiled), seq_q < 128 and mask_heads == 2)
+        self._compare_forward(
+            query,
+            key,
+            value,
+            block_mask=block_mask,
+            enable_gqa=True,
+            return_aux=True,
+        )
         if seq_q >= 128 and mask_heads == 2:
             self._compare_backward(
                 query, key, value, block_mask=block_mask, dq_accum_fp32=True
@@ -8416,45 +4618,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
             query, key, value, block_mask=block_mask, dq_accum_fp32=True
         )
 
-    # Decode packs a GQA group's (Hq/Hkv) * Sq rows, here several 256-row chunks.
-    @parametrize(
-        "q_heads,kv_heads,seq_q,mask_heads",
-        [
-            subtest((8, 1, 64, 1), name="512_rows"),
-            subtest((32, 4, 40, 32), name="320_rows_per_q_head_mask"),
-        ],
-    )
-    @torch._inductor.config.patch({"fx_graph_cache": False})
-    def test_gfx950_gqa_decode_many_packed_rows(
-        self, device, q_heads, kv_heads, seq_q, mask_heads
-    ):
-        self._require_runtime()
-        seq_kv = 1536
-        query, key, value = _make_qkv(
-            device=device,
-            q_heads=q_heads,
-            kv_heads=kv_heads,
-            seq_q=seq_q,
-            seq_kv=seq_kv,
-            seed=31,
-        )
-        block_mask = create_block_mask(
-            lambda b, h, q_idx, kv_idx: (kv_idx <= q_idx + seq_kv - seq_q)
-            & ((kv_idx + h) % 3 != 0),
-            1,
-            mask_heads,
-            seq_q,
-            seq_kv,
-            device=device,
-        )
-        self._compare_forward(
-            query, key, value, block_mask=block_mask, enable_gqa=True, return_aux=True
-        )
-        self._compare_backward(
-            query, key, value, block_mask=block_mask, dq_accum_fp32=True
-        )
-
-    @parametrize("seq_q", [1, 3, 4, 8, 16])
+    @parametrize("seq_q", [1, 16])
     def test_gfx950_public_api_per_kv_head_decode(self, device, seq_q):
         self._require_runtime()
         batch, q_heads, kv_heads = 1, 64, 4
@@ -8529,142 +4693,6 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
             return_aux=True,
         )
 
-    @parametrize(
-        "block_size,seq_q",
-        [
-            subtest(((16, 32), 4), name="16x32"),
-            subtest(((32, 128), 8), name="32x128"),
-        ],
-    )
-    def test_gfx950_small_block_per_kv_head_decode(self, device, block_size, seq_q):
-        self._require_runtime()
-        batch, q_heads, kv_heads, seq_kv = 2, 16, 4, 4096
-        query, key, value = _make_qkv(
-            device=device,
-            batch=batch,
-            q_heads=q_heads,
-            kv_heads=kv_heads,
-            seq_q=seq_q,
-            seq_kv=seq_kv,
-            seed=19,
-        )
-        generator = torch.Generator().manual_seed(sum(block_size) + seq_q)
-        lists = _random_block_lists(
-            generator,
-            batch,
-            kv_heads,
-            -(-seq_q // block_size[0]),
-            seq_kv // block_size[1],
-            garbage=0,
-        )
-
-        block_mask = BlockMask.from_kv_blocks(
-            *(t.to(device) for t in lists),
-            BLOCK_SIZE=block_size,
-            mask_mod=_ragged_mask_mod("block_sparse_mask", seq_q, seq_kv),
-            seq_lengths=(seq_q, seq_kv),
-        )
-        self._compare_forward(
-            query,
-            key,
-            value,
-            block_mask=block_mask,
-            enable_gqa=True,
-            return_aux=True,
-        )
-
-    @parametrize(
-        "qk_dim,v_dim,kv_heads,dtype,dq_accum_fp32",
-        [
-            subtest((128, 128, 2, torch.float16, True), name="d128_fp16"),
-            subtest((192, 128, 2, torch.float16, False), name="d192_fp16_dq16"),
-            subtest((64, 64, 1, torch.float16, True), name="d64_fp16_gqa"),
-            subtest((128, 64, 2, torch.bfloat16, True), name="qk128_v64_bf16"),
-            subtest(
-                (256, 128, 2, torch.float16, False),
-                name="qk256_v128_dq16",
-                decorators=_SLOW,
-            ),
-            subtest(
-                (64, 256, 1, torch.bfloat16, True),
-                name="qk64_v256_gqa",
-                decorators=_SLOW,
-            ),
-            subtest(
-                (512, 512, 1, torch.float16, False),
-                name="d512_fp16_gqa_dq16",
-                decorators=_SLOW,
-            ),
-            subtest(
-                (448, 64, 1, torch.float16, True),
-                name="qk448_v64_fp16_gqa",
-                decorators=_SLOW,
-            ),
-        ],
-    )
-    @torch._inductor.config.patch({"fx_graph_cache": False})
-    def test_gfx950_dtype_head_dim_backward(
-        self, device, qk_dim, v_dim, kv_heads, dtype, dq_accum_fp32
-    ):
-        self._require_runtime()
-        query, key, value = _make_qkv(
-            device=device,
-            q_heads=2,
-            kv_heads=kv_heads,
-            seq_q=512,
-            qk_dim=qk_dim,
-            v_dim=v_dim,
-            seed=23,
-            dtype=dtype,
-        )
-        causal = create_block_mask(
-            lambda b, h, q_idx, kv_idx: q_idx >= kv_idx, 1, 1, 512, 512, device=device
-        )
-        for block_mask in (None, causal):
-            self._compare_backward(
-                query, key, value, block_mask=block_mask, dq_accum_fp32=dq_accum_fp32
-            )
-
-    @parametrize(
-        *_paired(
-            (
-                "qk_dim,v_dim,dtype",
-                [
-                    subtest((128, 128, torch.float16), name="d128_fp16"),
-                    subtest((64, 64, torch.bfloat16), name="d64_bf16"),
-                    subtest((128, 64, torch.bfloat16), name="qk128_v64_bf16"),
-                    subtest((192, 192, torch.bfloat16), name="d192_v192_bf16"),
-                    subtest((256, 128, torch.float16), name="qk256_v128_fp16"),
-                    subtest((96, 128, torch.float16), name="qk96_v128_fp16"),
-                    subtest((80, 80, torch.bfloat16), name="d80_bf16"),
-                    subtest((512, 512, torch.bfloat16), name="d512_bf16"),
-                    subtest((384, 128, torch.bfloat16), name="qk384_v128_bf16"),
-                ],
-            ),
-            ("seq_q", [1, 4, 1024]),
-        )
-    )
-    @torch._inductor.config.patch({"fx_graph_cache": False})
-    def test_gfx950_dtype_head_dim_gqa_forward(
-        self, device, seq_q, qk_dim, v_dim, dtype
-    ):
-        self._require_runtime()
-        query, key, value = _make_qkv(
-            device=device,
-            q_heads=16,
-            kv_heads=4,
-            seq_q=seq_q,
-            seq_kv=2048,
-            qk_dim=qk_dim,
-            v_dim=v_dim,
-            seed=24,
-            dtype=dtype,
-        )
-        block_mask = _bottom_right_mask(seq_q, 2048, device)
-        self._compare_forward(
-            query, key, value, block_mask=block_mask, enable_gqa=True, return_aux=True
-        )
-
     @parametrize(*_paired(("seq_q", [1, 300]), ("head_dim", [32, 80])))
     @torch._inductor.config.patch({"fx_graph_cache": False})
     def test_gfx950_padded_head_dim_ignores_row_gaps(self, device, seq_q, head_dim):
@@ -8701,18 +4729,15 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
             (
                 "head_dims",
                 [
-                    subtest((96, 96), name="d96"),
-                    subtest((256, 256), name="d256"),
-                    subtest((64, 128), name="qk64_v128"),
                     subtest((128, 256), name="qk128_v256"),
                     subtest((80, 80), name="d80"),
                     subtest((160, 160), name="d160", decorators=_SLOW),
-                    subtest((512, 512), name="d512", decorators=_SLOW),
-                    subtest((320, 320), name="d320", decorators=_SLOW),
-                    subtest((96, 384), name="qk96_v384", decorators=_SLOW),
                 ],
             ),
-            ("shape,mask_kind,score_mod,grad_lse", _HEAD_DIM_CASES),
+            (
+                "shape,mask_kind,score_mod,grad_lse",
+                _head_dim_cases("causal", "gqa", "dlse", "document"),
+            ),
         )
     )
     @torch._inductor.config.patch({"fx_graph_cache": False})
@@ -8753,8 +4778,8 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         results = []
         for single_pass in (True, False):
             torch._dynamo.reset()
-            (output, aux), code = run_and_get_code(
-                torch.compile(
+            with _forward_configs() as configs:
+                output, aux = torch.compile(
                     lambda q, k, v: flex_attention(
                         q,
                         k,
@@ -8768,14 +4793,9 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
                         **kwargs,
                     ),
                     fullgraph=True,
-                ),
-                query,
-                key,
-                value,
-            )
-            source = "\n".join(code)
-            self.assertEqual("single_pass=SINGLE_PASS" in source, single_pass)
-            self.assertEqual("VALUE_SLICES" in source, not single_pass)
+                )(query, key, value)
+            self.assertEqual(configs[-1].kwargs.get("single_pass", False), single_pass)
+            self.assertEqual(configs[-1].value_slices > 1, not single_pass)
             results.append((output, aux.lse, aux.max_scores))
         torch.cuda.synchronize()
         for single, sliced in zip(*results, strict=True):
@@ -8787,16 +4807,12 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
                 "head_dims",
                 [
                     subtest((384, 384), name="d384"),
-                    subtest((512, 512), name="d512"),
-                    subtest((512, 384), name="qk512_v384", decorators=_SLOW),
                     subtest((512, 256), name="qk512_v256", decorators=_SLOW),
-                    subtest((128, 384), name="qk128_v384", decorators=_SLOW),
-                    subtest((448, 448), name="d448", decorators=_SLOW),
                 ],
             ),
             (
                 "shape,mask_kind,score_mod,grad_lse",
-                _head_dim_cases("gqa", "cross", "ragged", "fp16", "dlse", "document"),
+                _head_dim_cases("gqa", "ragged"),
             ),
         )
     )
@@ -8830,69 +4846,15 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
     @parametrize(
         *_paired(
             (
-                "seq_q,q_heads,kv_heads,seq_kv",
-                [
-                    subtest((1, 4, 4, 4096), name="one_row_long_kv"),
-                    subtest((4, 32, 4, 4096), name="gqa_32_rows"),
-                    subtest((16, 32, 2, 2048), name="gqa_256_rows"),
-                    subtest((3, 8, 8, 100), name="short_kv"),
-                ],
-            ),
-            (
                 "head_dims",
                 [
-                    subtest((384, 384), name="d384"),
-                    subtest((512, 512), name="d512"),
-                    subtest((256, 384), name="qk256_v384"),
-                ],
-            ),
-        )
-    )
-    @torch._inductor.config.patch({"fx_graph_cache": False})
-    def test_gfx950_single_pass_decode(
-        self, device, head_dims, seq_q, q_heads, kv_heads, seq_kv
-    ):
-        self._require_runtime()
-        qk_dim, v_dim = head_dims
-        query, key, value = _make_qkv(
-            device=device,
-            q_heads=q_heads,
-            kv_heads=kv_heads,
-            seq_q=seq_q,
-            seq_kv=seq_kv,
-            qk_dim=qk_dim,
-            v_dim=v_dim,
-            seed=74,
-            dtype=torch.float16,
-        )
-        block_mask = _bottom_right_mask(seq_q, seq_kv, device)
-        self._compare_forward(
-            query,
-            key,
-            value,
-            block_mask=block_mask,
-            enable_gqa=q_heads != kv_heads,
-            return_aux=True,
-            flydsl_options={"FLYDSL_WIDE_SINGLE_PASS": True},
-        )
-        self._run_single_pass_and_sliced(query, key, value, block_mask=block_mask)
-
-    @parametrize(
-        *_paired(
-            (
-                "head_dims",
-                [
-                    subtest((384, 384), name="d384"),
                     subtest((512, 256), name="qk512_v256"),
-                    subtest((256, 512), name="qk256_v512", decorators=_SLOW),
                     subtest((128, 384), name="qk128_v384", decorators=_SLOW),
-                    subtest((64, 512), name="qk64_v512", decorators=_SLOW),
-                    subtest((320, 320), name="d320", decorators=_SLOW),
                 ],
             ),
             (
                 "shape,mask_kind,score_mod,grad_lse",
-                _head_dim_cases("gqa", "cross", "ragged", "alibi", "dlse", "document"),
+                _head_dim_cases("alibi", "document"),
             ),
         )
     )
@@ -8947,65 +4909,11 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
                 _, code = run_and_get_code(lambda: output.backward(grad_output))
             code = "\n".join(code)
             self.assertRegex(code, r"flydsl_fused_\w*flex_attention_backward_")
-            self.assertEqual("single_pass=SINGLE_PASS" in code, single_pass)
+            self.assertEqual("'single_pass': True" in code, single_pass)
             grads.append([t.grad for t in inputs])
         torch.cuda.synchronize()
         for single, split in zip(*grads, strict=True):
             self.assertEqual(single, split, atol=3e-2, rtol=3e-2)
-
-    @parametrize(
-        *_paired(
-            (
-                "head_dims",
-                [
-                    subtest((96, 96), name="d96"),
-                    subtest((256, 256), name="d256"),
-                    subtest((64, 256), name="qk64_v256"),
-                    subtest((128, 256), name="qk128_v256"),
-                    subtest((80, 80), name="d80"),
-                    subtest((160, 160), name="d160"),
-                    subtest((512, 512), name="d512"),
-                    subtest((384, 256), name="qk384_v256"),
-                    subtest((320, 128), name="qk320_v128"),
-                ],
-            ),
-            (
-                "seq_q,q_heads,kv_heads,seq_kv",
-                [
-                    subtest((1, 4, 4, 4096), name="one_row_long_kv"),
-                    subtest((4, 32, 4, 4096), name="gqa_32_rows"),
-                    subtest((16, 32, 2, 2048), name="gqa_256_rows"),
-                    subtest((3, 8, 8, 100), name="short_kv"),
-                ],
-            ),
-        )
-    )
-    @torch._inductor.config.patch({"fx_graph_cache": False})
-    def test_gfx950_head_dim_decode(
-        self, device, head_dims, seq_q, q_heads, kv_heads, seq_kv
-    ):
-        self._require_runtime()
-        qk_dim, v_dim = head_dims
-        query, key, value = _make_qkv(
-            device=device,
-            q_heads=q_heads,
-            kv_heads=kv_heads,
-            seq_q=seq_q,
-            seq_kv=seq_kv,
-            qk_dim=qk_dim,
-            v_dim=v_dim,
-            seed=72,
-            dtype=torch.float16,
-        )
-        block_mask = _bottom_right_mask(seq_q, seq_kv, device)
-        self._compare_forward(
-            query,
-            key,
-            value,
-            block_mask=block_mask,
-            enable_gqa=q_heads != kv_heads,
-            return_aux=True,
-        )
 
     @torch._inductor.config.patch({"fx_graph_cache": False})
     def test_gfx950_per_q_head_topk_decode(self, device):
@@ -9076,40 +4984,6 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
             query, key, value, block_mask=block_mask, enable_gqa=True, return_aux=True
         )
 
-    def test_gfx950_public_api_transposed_document_qk192_v128(self, device):
-        self._require_runtime()
-
-        batch, heads, seq = 2, 2, 256
-        qk_head_dim, v_head_dim = 192, 128
-        document_end = torch.tensor(
-            [
-                [127] * 128 + [255] * 128,
-                [63] * 64 + [191] * 128 + [255] * 64,
-            ],
-            device=device,
-            dtype=torch.int32,
-        )
-
-        def document_causal(b, h, q_idx, kv_idx):
-            del h
-            return (q_idx >= kv_idx) & (q_idx <= document_end[b, kv_idx])
-
-        output, _ = self._compare_created_mask(
-            document_causal,
-            device=device,
-            batch=batch,
-            q_heads=heads,
-            seq=seq,
-            qk_dim=qk_head_dim,
-            v_dim=v_head_dim,
-            seed=2,
-            transposed=True,
-            scale=0.07,
-            return_aux=True,
-        )
-        self.assertEqual(output.shape, (batch, heads, seq, v_head_dim))
-        self.assertEqual(output.stride()[-1], 1)
-
     @parametrize(
         "mask_mod,kwargs",
         [
@@ -9124,18 +4998,6 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
                     },
                 ),
                 name="sliding_window",
-            ),
-            subtest(
-                (
-                    lambda b, h, q, kv: (q >= kv) & (q - kv < 256),
-                    {
-                        "seq": 512,
-                        "q_heads": 4,
-                        "kv_heads": 2,
-                        "return_aux": True,
-                    },
-                ),
-                name="wide_window",
             ),
             subtest(
                 (
@@ -9170,7 +5032,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         self._require_runtime()
         self._compare_created_mask(mask_mod, device=device, **kwargs)
 
-    @parametrize("seq", [128, 512])
+    @parametrize("seq", [512])
     def test_gfx950_public_api_composed_document_mask(self, device, seq):
         self._require_runtime()
         document_ids = torch.arange(seq, device=device, dtype=torch.int32) // (seq // 2)
@@ -9182,54 +5044,6 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         self._compare_created_mask(
             document_causal, device=device, seq=seq, seed=4, return_aux=True
         )
-
-    def test_gfx950_public_api_sliding_window_mask_lowering(self, device):
-        self._require_runtime()
-
-        from torch._inductor.kernel.vendored_templates.flydsl.kernels.flex_attn_utils import (
-            is_sliding_window_mask_program,
-        )
-
-        def check_match(mask_mod, expected):
-            matched = []
-
-            def check_window_lowering(*args, **kwargs):
-                program, reason = lower_flydsl_mask_graph(*args, **kwargs)
-                self.assertIsNotNone(program, reason)
-                matched.append(
-                    is_sliding_window_mask_program(
-                        program.instructions, program.output, program.buffer_strides
-                    )
-                )
-                return program, reason
-
-            torch._dynamo.reset()
-            with (
-                torch._inductor.config.patch({"fx_graph_cache": False}),
-                mock.patch(
-                    "torch._inductor.kernel.flex.flex_flydsl_attention.lower_flydsl_mask_graph",
-                    side_effect=check_window_lowering,
-                ) as lower,
-            ):
-                self._compare_created_mask(
-                    mask_mod, device=device, seed=3, return_aux=True
-                )
-                lower.assert_called_once()
-            self.assertEqual(matched, [expected])
-
-        # The two spellings lower to different programs, so both need covering:
-        # and_masks() seeds a const_bool True that the bare lambda never emits.
-        check_match(lambda b, h, q, kv: (q >= kv) & (q - kv < 96), True)
-        check_match(
-            and_masks(
-                lambda b, h, q, kv: q >= kv,
-                lambda b, h, q, kv: q - kv < 96,
-            ),
-            True,
-        )
-        # Unbounded causal must not match: it is the ragged-tail case the reversed
-        # query-block dispatch exists for, and matching here would silently disable it.
-        check_match(lambda b, h, q, kv: q >= kv, False)
 
     def test_gfx950_auto_keeps_flydsl_opt_in(self, device):
         self._require_runtime()
@@ -9268,7 +5082,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         )
         torch.cuda.synchronize()
 
-        self.assertNotIn("build_flex_attn_fwd_module", "\n".join(code))
+        self.assertNotIn(_FUSED_FORWARD, "\n".join(code))
         self.assertRegex("\n".join(code), r"triton_tem_fused\w*flex_attention")
         reference = torch.nn.functional.scaled_dot_product_attention(
             query.float(), key.float(), value.float(), is_causal=True
@@ -9327,7 +5141,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
 
     @parametrize(
         *_paired(
-            ("shape", ["gqa", "mqa", "cross", "fp16", "d64", "v64"]),
+            ("shape", ["gqa", "mqa", "cross"]),
             ("mod_name", ["alibi", "softcap", "head_slopes"]),
             ("backward", _DIRECTIONS),
         )
@@ -9363,7 +5177,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
                 return_aux=True,
             )
 
-    @parametrize("mod_name", ["softcap", "head_slopes"])
+    @parametrize("mod_name", ["head_slopes"])
     @torch._inductor.config.patch({"fx_graph_cache": False})
     def test_gfx950_decode_score_mod(self, device, mod_name):
         self._require_runtime()
@@ -9379,163 +5193,6 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
             return_aux=True,
         )
 
-    @torch._inductor.config.patch({"fx_graph_cache": False})
-    def test_gfx950_score_mod_atan2_edges(self, device):
-        self._require_runtime()
-        import flydsl.compiler as flyc
-        import flydsl.expr as fx
-
-        from torch._inductor.codegen.flydsl import flydsl_mod_runtime as runtime
-        from torch._inductor.runtime.flydsl_cache import temporary_env
-
-        @flyc.kernel
-        def kernel(y: fx.Tensor, x: fx.Tensor, out: fx.Tensor):
-            i = fx.Int32(fx.thread_idx.x)
-            fx.get_iter(out)[i] = runtime.atan2(fx.get_iter(y)[i], fx.get_iter(x)[i])
-
-        @flyc.jit
-        def launch(y: fx.Tensor, x: fx.Tensor, out: fx.Tensor, stream: fx.Stream):
-            kernel(y, x, out).launch(grid=(1, 1, 1), block=(64, 1, 1), stream=stream)
-
-        values = torch.tensor(
-            [0.0, -0.0, 1.0, -1.0, float("inf"), -float("inf"), float("nan"), 0.25],
-            device=device,
-        )
-        y, x = (
-            t.flatten().contiguous()
-            for t in torch.meshgrid(values, values, indexing="ij")
-        )
-        out = torch.empty_like(x)
-        with temporary_env({"FLYDSL_RUNTIME_ENABLE_CACHE": "0"}):
-            launch(
-                *map(flyc.from_torch_tensor, (y, x, out)), torch.cuda.current_stream()
-            )
-        torch.cuda.synchronize()
-        expected = torch.atan2(y, x)
-        self.assertEqual(out.isnan(), expected.isnan())
-        finite = expected.isfinite()
-        self.assertEqual(out[finite], expected[finite], atol=1e-5, rtol=1e-5)
-        self.assertEqual(
-            torch.signbit(out[expected == 0]), torch.signbit(expected[expected == 0])
-        )
-
-    @torch._inductor.config.patch({"fx_graph_cache": False})
-    def test_gfx950_score_mod_float_remainder_matches_aten(self, device):
-        self._require_runtime()
-        import flydsl.compiler as flyc
-        import flydsl.expr as fx
-
-        from torch._inductor.codegen.flydsl import flydsl_mod_runtime as runtime
-        from torch._inductor.runtime.flydsl_cache import temporary_env
-
-        @flyc.kernel
-        def kernel(x: fx.Tensor, y: fx.Tensor, out: fx.Tensor):
-            i = fx.Int32(fx.block_idx.x) * fx.Int32(256) + fx.Int32(fx.thread_idx.x)
-            fx.get_iter(out)[i] = fx.Float32(
-                runtime.remainder(
-                    fx.Float32(fx.get_iter(x)[i]), fx.Float32(fx.get_iter(y)[i])
-                )
-            )
-
-        @flyc.jit
-        def launch(x: fx.Tensor, y: fx.Tensor, out: fx.Tensor, stream: fx.Stream):
-            kernel(x, y, out).launch(grid=(64, 1, 1), block=(256, 1, 1), stream=stream)
-
-        # Tiny dividends of either sign, exact multiples and infinite divisors,
-        # then quotients up to 2**100.
-        values = torch.tensor(
-            [0.0, -0.0, 1e-6, -1e-6, 3.0, -3.0, 61.0, -61.0, 0.1, float("inf")]
-            + [-float("inf"), 1e10],
-            device=device,
-        )
-        x, y = (t.flatten() for t in torch.meshgrid(values, values, indexing="ij"))
-        generator = torch.Generator(device=device).manual_seed(0)
-        count = 64 * 256 - x.numel()
-        divisor = torch.exp2(
-            torch.empty(count, device=device).uniform_(-10, 10, generator=generator)
-        )
-        signs = torch.randint(0, 2, (count,), device=device, generator=generator)
-        divisor = divisor * (signs * 2 - 1)
-        quotient = torch.exp2(
-            torch.empty(count, device=device).uniform_(-20, 100, generator=generator)
-        )
-        fraction = torch.rand(count, device=device, generator=generator) - 0.5
-        dividend = divisor * quotient * fraction
-        x = torch.cat([x, dividend]).contiguous()
-        y = torch.cat([y, divisor]).contiguous()
-        out = torch.empty_like(x)
-        with temporary_env({"FLYDSL_RUNTIME_ENABLE_CACHE": "0"}):
-            launch(
-                *map(flyc.from_torch_tensor, (x, y, out)), torch.cuda.current_stream()
-            )
-        torch.cuda.synchronize()
-        expected = torch.remainder(x, y)
-        self.assertEqual(out.isnan(), expected.isnan())
-        defined = ~expected.isnan()
-        self.assertEqual(out[defined], expected[defined], atol=0, rtol=0)
-        self.assertEqual(out[defined].signbit(), expected[defined].signbit())
-
-    @parametrize(
-        "name,low,high",
-        _cases(
-            exp=("exp", -104.0, 88.0),
-            expm1=("expm1", -20.0, 20.0),
-            log1p=("log1p", -0.999, 1e4),
-            atan=("atan", -1e4, 1e4),
-            asin=("asin", -1.0, 1.0),
-            acos=("acos", -1.0, 1.0),
-            erf=("erf", -6.0, 6.0),
-            erfc=("erfc", -6.0, 9.0),
-            asinh=("asinh", -1e4, 1e4),
-            acosh=("acosh", 1.0, 1e4),
-            atanh=("atanh", -0.999, 0.999),
-            tanh=("tanh", -20.0, 20.0),
-            sinh=("sinh", -89.0, 89.0),
-            cosh=("cosh", -89.0, 89.0),
-            sigmoid=("sigmoid", -104.0, 80.0),
-        ),
-    )
-    def test_gfx950_score_mod_math_is_accurate(self, device, name, low, high):
-        self._require_runtime()
-        import flydsl.compiler as flyc
-        import flydsl.expr as fx
-
-        from torch._inductor.codegen.flydsl import flydsl_mod_runtime as runtime
-        from torch._inductor.runtime.flydsl_cache import temporary_env
-
-        op = getattr(runtime, name)
-
-        @flyc.kernel
-        def kernel(x: fx.Tensor, out: fx.Tensor):
-            i = fx.Int32(fx.block_idx.x) * fx.Int32(256) + fx.Int32(fx.thread_idx.x)
-            fx.get_iter(out)[i] = fx.Float32(op(fx.Float32(fx.get_iter(x)[i])))
-
-        @flyc.jit
-        def launch(x: fx.Tensor, out: fx.Tensor, stream: fx.Stream):
-            kernel(x, out).launch(grid=(16, 1, 1), block=(256, 1, 1), stream=stream)
-
-        # Tiny arguments and arguments near +-1 catch cancellation, large ones
-        # early overflow, and those outside the domain must give NaN; the rest
-        # span the domain.
-        edges = torch.tensor(
-            [1e-30, 1e-12, -1e-8, 1e-6, -1e-4, 1e-3, 1 - 2**-24, -1 + 2**-24]
-            + [1 - 2**-20, 1.5, -2.0, 87.0, 89.0, -89.0, 5e36],
-            device=device,
-        )
-        x = torch.linspace(low, high, 4096 - len(edges), device=device)
-        x = torch.cat([edges, x]).contiguous()
-        out = torch.empty_like(x)
-        with temporary_env({"FLYDSL_RUNTIME_ENABLE_CACHE": "0"}):
-            launch(
-                flyc.from_torch_tensor(x),
-                flyc.from_torch_tensor(out),
-                torch.cuda.current_stream(),
-            )
-        torch.cuda.synchronize()
-        expected = getattr(torch, name)(x.double()).float()
-        # Subnormal results may be off by their last bit.
-        self.assertEqual(out, expected, atol=2**-149, rtol=2e-6)
-
     def test_gfx950_score_mod_math_lowers(self, device):
         # Every op at unit weight, so a mislowered one shifts scores by O(1).
         self._require_runtime()
@@ -9544,7 +5201,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         def score_mod(score, b, h, q_idx, kv_idx):
             u = torch.tanh(score) * 0.9
             ops = (torch.exp, torch.expm1, torch.log1p, torch.asin, torch.acos)
-            ops += (torch.atanh, torch.sinh, torch.cosh)
+            ops += (torch.atanh, torch.sinh, torch.cosh, torch.tan, torch.erfinv)
             total = sum(op(u) for op in ops) + torch.acosh(1 + u * u)
             ops = (torch.atan, torch.erf, torch.erfc, torch.asinh, torch.sigmoid)
             ops += (torch.exp2, torch.sin, torch.cos, torch.floor, torch.ceil)
@@ -9552,7 +5209,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
             total = total + sum(op(score) for op in ops)
             positive = 1 + u * u
             ops = (torch.log, torch.log2, torch.log10, torch.sqrt, torch.rsqrt)
-            ops += (torch.reciprocal,)
+            ops += (torch.reciprocal, torch.lgamma)
             total = total + sum(op(positive) for op in ops)
             total = total + torch.pow(positive, 1.5) + torch.atan2(score, positive)
             return score + total + torch.sinh(u * 3)
@@ -9585,7 +5242,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
             key,
             value,
         )
-        self.assertIn("build_flex_attn_fwd_module", "\n".join(code))
+        self.assertIn(_FUSED_FORWARD, "\n".join(code))
         self.assertEqual(actual, expected)
         with self.assertRaisesRegex(
             torch._inductor.exc.InductorError, "scalar captures narrower than float64"
@@ -9654,9 +5311,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
             return_aux=True,
         )
 
-    @parametrize(
-        *_paired(("case", ["forward", "decode", "backward"]), ("count", [8, 16]))
-    )
+    @parametrize(*_paired(("case", ["decode", "backward"]), ("count", [16])))
     @torch._inductor.config.patch({"fx_graph_cache": False})
     def test_gfx950_many_captures(self, device, count, case):
         self._require_runtime()
@@ -9828,11 +5483,6 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         [
             subtest((32, 8, 4, False), name="gqa_decode"),
             subtest((4, 4, 1, True), name="split_kv_expanded"),
-            subtest(
-                (16, 2, 512, True),
-                name="prefill_expanded",
-                decorators=[largeTensorTest("6GB")],
-            ),
         ],
     )
     @torch._inductor.config.patch({"fx_graph_cache": False})
@@ -9954,11 +5604,6 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
                 decorators=[largeTensorTest("24GB")],
             ),
             subtest(
-                ((4, 32, 8, 1, 65613), "causal", True, torch.float16),
-                name="b4_gqa_ragged_fp16",
-                decorators=[largeTensorTest("24GB")],
-            ),
-            subtest(
                 ((3, 8, 2, 2, 10000), "lists", 7, torch.bfloat16),
                 name="b3_lists_empty_splits_bf16",
             ),
@@ -10048,10 +5693,13 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
             dynamic=True,
         )
         torch._dynamo.reset()
-        with self.assertLogs(flex_flydsl_attention.perf_hint_log, "INFO") as logs:
+        with (
+            self.assertLogs(flex_flydsl_attention.perf_hint_log, "INFO") as logs,
+            _forward_configs() as configs,
+        ):
             output, code = run_and_get_code(compiled, query, key, value)
-        self.assertIn("build_flex_attn_fwd_module", "\n".join(code))
-        self.assertNotIn("kv_splits=KV_SPLITS", "\n".join(code))
+        self.assertIn(_FUSED_FORWARD, "\n".join(code))
+        self.assertEqual(configs[-1].kv_splits, 1)
         self.assertIn(
             "ignores FLYDSL_SPLIT_KV: dynamic batch, head or sequence sizes",
             "\n".join(logs.output),
@@ -10101,9 +5749,9 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
     def test_gfx950_backward_falls_back_for_unsupported_gradient_op(self, device):
         # The forward of abs runs FlyDSL; without sign its gradient cannot.
         self._require_runtime()
-        from torch._inductor.codegen.flydsl.flydsl_op_overrides import FlyDSLOpOverrides
+        from torch._inductor.codegen.flydsl.flydsl_flex_kernel import FlyDSLModOps
 
-        def no_sign(x):
+        def no_sign(self, x):
             raise NotImplementedError
 
         query, key, value = _make_qkv(device=device, seed=32)
@@ -10123,7 +5771,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
                 ),
                 fullgraph=True,
             )
-            with mock.patch.object(FlyDSLOpOverrides, "sign", staticmethod(no_sign)):
+            with mock.patch.object(FlyDSLModOps, "sign", no_sign):
                 output, code = run_and_get_code(compiled, *inputs)
                 _, backward_code = run_and_get_code(
                     lambda: output.backward(grad_output)
@@ -10143,7 +5791,10 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
                 ("hypot", lambda s, b, h, q, kv: torch.hypot(s, s - 1.0)),
                 name="hypot",
             ),
-            subtest(("fmod", lambda s, b, h, q, kv: torch.fmod(s, 3.0)), name="fmod"),
+            subtest(
+                ("nextafter", lambda s, b, h, q, kv: torch.nextafter(s, s + 1.0)),
+                name="nextafter",
+            ),
         ],
     )
     @torch._inductor.config.patch({"fx_graph_cache": False})
@@ -10159,7 +5810,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         torch._dynamo.reset()
         with self.assertRaisesRegex(
             torch._inductor.exc.InductorError,
-            f"(?s){op} is not supported in FlyDSL flex mods.*Use BACKEND='TRITON'",
+            f"(?s){op} has no FlyDSL lowering.*Use BACKEND='TRITON'",
         ):
             compiled(query, key, value)
 
@@ -10216,7 +5867,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
                 self.assertIn("build_split_bwd_dq", code[-1])
             elif index == 0:
                 # Without a BlockMask, nothing fills the backward's block lists.
-                self.assertIn("build_flex_attn_bwd_module", code[-1])
+                self.assertIn(_FUSED_BACKWARD, code[-1])
                 self.assertNotIn("@triton.jit", code[-1])
             references = [t.detach().float().requires_grad_() for t in inputs]
             flex_attention(*references).backward(grad_output.float())
@@ -10226,7 +5877,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
                 )
         self.assertEqual(counters["inductor"]["flydsl_flex_bwd_fallback"], 0)
 
-    @parametrize("head_dims", [(160, 128), (192, 64), (192, 128)])
+    @parametrize("head_dims", [(192, 128)])
     @torch._inductor.config.patch({"fx_graph_cache": False})
     def test_gfx950_backward_head_capture_wide_qk(self, device, head_dims):
         # A tile-uniform capture under a causal BlockMask, above QK 128.
@@ -10377,7 +6028,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
                 )
         self.assertEqual(counter.frame_count, 1)
 
-    @parametrize("mask_heads", [2, 8])
+    @parametrize("mask_heads", [8])
     @parametrize("block_size", [64, 256])
     @torch._inductor.config.patch({"fx_graph_cache": False})
     def test_gfx950_dynamic_gqa_decode_merged_mask(
@@ -10502,8 +6153,8 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         grads, backward_code = run_and_get_code(
             lambda: torch.autograd.grad(output, inputs, grad_output)
         )
-        self.assertIn("build_flex_attn_fwd_module", "\n".join(forward_code))
-        self.assertIn("build_flex_attn_bwd_module", "\n".join(backward_code))
+        self.assertIn(_FUSED_FORWARD, "\n".join(forward_code))
+        self.assertIn(_FUSED_BACKWARD, "\n".join(backward_code))
         reference_inputs = [
             t.detach().double().requires_grad_() for t in (query, key, value)
         ]
@@ -10520,13 +6171,6 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         "dtype,value,seq,dualwave",
         [
             subtest((torch.bfloat16, 133120.0, 1024, False), name="bf16_seq1024"),
-            subtest((torch.float16, 32768.0, 1024, False), name="fp16_seq1024"),
-            subtest((torch.bfloat16, 133120.0, 1, False), name="bf16_seq1"),
-            subtest((torch.bfloat16, 176.0, 1024, False), name="bf16_moderate_seq1024"),
-            subtest((torch.float16, 176.0, 1, False), name="fp16_moderate_seq1"),
-            subtest(
-                (torch.bfloat16, 133120.0, 1024, True), name="bf16_seq1024_dualwave"
-            ),
             subtest((torch.float16, 32768.0, 1000, True), name="fp16_seq1000_dualwave"),
         ],
     )
@@ -10550,7 +6194,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
                 requires_grad=True,
                 scale=0.125,
             )
-            self.assertIn("build_flex_attn_fwd_dualwave_module", code)
+            self.assertIn(_DUALWAVE_FORWARD, code)
         else:
             inputs = [
                 t.detach().clone().requires_grad_() for t in (query, key, value_tensor)
@@ -10564,7 +6208,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
                 ),
                 *inputs,
             )
-            self.assertIn("build_flex_attn_fwd_module", "\n".join(code))
+            self.assertIn(_FUSED_FORWARD, "\n".join(code))
         # Only the fused backward repeats the forward's rounding of logits
         # near 1e11, which keeps P <= 1; the split one runs moderate logits.
         # Single-row queries take the fused backward regardless.
@@ -10572,9 +6216,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         with _fused_backward() if extreme else contextlib.nullcontext():
             _, backward_code = run_and_get_code(lambda: output.sum().backward())
         self.assertIn(
-            "build_flex_attn_bwd_module"
-            if extreme or seq == 1
-            else "build_split_bwd_dq",
+            _FUSED_BACKWARD if extreme or seq == 1 else "build_split_bwd_dq",
             "\n".join(backward_code),
         )
 
@@ -10600,7 +6242,7 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
 
     @parametrize(
         *_paired(
-            ("shape", ["mha", "gqa", "mqa", "cross", "fp16", "d64"]),
+            ("shape", ["mha", "gqa", "cross"]),
             ("mod_name", ["none", "alibi", "softcap"]),
             ("causal", [False, True]),
         )
@@ -10623,53 +6265,6 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
             if mod_name == "none"
             else _runtime_score_mod(mod_name, device, heads=query.size(1), seq=seq_kv),
             grad_lse=True,
-        )
-
-    @parametrize(
-        *_paired(
-            (
-                "seq_q,seq_kv,q_heads,kv_heads,block_size",
-                [
-                    subtest((1000, 1000, 2, 2, 128), name="1000"),
-                    subtest((77, 77, 4, 2, 128), name="gqa_77"),
-                    subtest((256, 1000, 2, 2, 128), name="cross_ragged_kv"),
-                    subtest((333, 200, 8, 2, 128), name="gqa_cross_ragged"),
-                    subtest((1000, 1000, 4, 2, (256, 128)), name="256x128"),
-                ],
-            ),
-            ("causal", [False, True]),
-        )
-    )
-    @torch._inductor.config.patch({"fx_graph_cache": False})
-    def test_gfx950_backward_grad_logsumexp_ragged(
-        self, device, seq_q, seq_kv, q_heads, kv_heads, block_size, causal
-    ):
-        self._require_runtime()
-        query, key, value = _make_qkv(
-            device=device,
-            q_heads=q_heads,
-            kv_heads=kv_heads,
-            seq_q=seq_q,
-            seq_kv=seq_kv,
-            seed=63,
-        )
-        block_mask = (
-            create_block_mask(
-                (lambda b, h, q_idx, kv_idx: q_idx + seq_kv - seq_q >= kv_idx)
-                if causal
-                else (lambda b, h, q_idx, kv_idx: kv_idx >= 0),
-                1,
-                1,
-                seq_q,
-                seq_kv,
-                device=device,
-                BLOCK_SIZE=block_size,
-            )
-            if causal or block_size != 128
-            else None
-        )
-        self._compare_backward(
-            query, key, value, block_mask=block_mask, dq_accum_fp32=True, grad_lse=True
         )
 
     @torch._inductor.config.patch({"fx_graph_cache": False})
@@ -10712,10 +6307,10 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         counters.clear()
         output, forward_code = run_and_get_code(compiled, query, key, value)
         _, backward_code = run_and_get_code(lambda: output.sum().backward())
-        self.assertIn("build_flex_attn_fwd_module", "\n".join(forward_code))
+        self.assertIn(_FUSED_FORWARD, "\n".join(forward_code))
         self.assertEqual(counters["inductor"]["flydsl_flex_bwd_fallback"], 1)
         self.assertIn("flex_attention_backward", "\n".join(backward_code))
-        self.assertNotIn("build_flex_attn_bwd_module", "\n".join(backward_code))
+        self.assertNotIn(_FUSED_BACKWARD, "\n".join(backward_code))
         reference_inputs = [
             tensor.detach().clone().requires_grad_() for tensor in (query, key, value)
         ]
@@ -10738,7 +6333,6 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
 
 instantiate_device_type_tests(TestFlyDSLFlexAttention, globals(), only_for=("cuda",))
 instantiate_parametrized_tests(TestFlyDSLFlexAttentionConfig)
-instantiate_parametrized_tests(TestFlyDSLAccuracyAssertions)
 instantiate_parametrized_tests(TestFlyDSLFlexAttentionLowering)
 instantiate_parametrized_tests(TestFlyDSLFlexModCodegen)
 

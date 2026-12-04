@@ -386,8 +386,8 @@ class FlexKernelOptions(TypedDict, total=False):
     kernels, and skipped when the flattened grid would not fit; may add a size
     guard with dynamic shapes."""
 
-    BACKEND: NotRequired[_Backend]
-    """Selects a specific kernel backend.
+    BACKEND: NotRequired[_Backend | tuple[_Backend, ...]]
+    """Selects a specific kernel backend, or a preference-ordered tuple of backends.
 
     Options:
         - "AUTO": Use current heuristics (typically Triton-based kernels with
@@ -396,7 +396,13 @@ class FlexKernelOptions(TypedDict, total=False):
         - "TRITON_DECODE": Triton flex_decoding kernel, only available for short sequence lengths with specific configurations
         - "FLASH": Experimental: Flash Attention kernel (cute-dsl), user needs to have flash installed
         - "FLYDSL": Experimental FlyDSL forward and backward kernels for bf16/fp16
-          on ROCm gfx950, requiring the optional FlyDSL dependency; see the note below.
+          on ROCm gfx950, requiring the optional ``flydsl`` and ``flykernels`` packages;
+          see the note below.
+
+    A tuple such as ``("FLYDSL", "TRITON")`` lets FLYDSL fall back to the next
+    backend when its packages are not installed: FLYDSL is dropped with a
+    warning and the first remaining backend is used. FLASH cannot be part of a
+    tuple.
 
     This option cannot be combined with legacy knobs such as ``FORCE_USE_FLEX_ATTENTION``.
     Raises an error if the requested forward backend cannot be used. Default: "AUTO"
@@ -2260,9 +2266,10 @@ _FLYDSL_MAX_KV_SPLITS = 256
 
 
 def _check_flydsl_options(kernel_options: dict[str, Any]) -> None:
-    """Validate ``FLYDSL_*`` options under ``BACKEND="FLYDSL"``, whose kernels
-    are the only ones that read them; other backends drop them unchecked."""
-    flydsl = kernel_options.get("BACKEND") == "FLYDSL"
+    """Validate ``FLYDSL_*`` options when ``BACKEND`` includes FLYDSL, whose
+    kernels are the only ones that read them; other backends drop them unchecked."""
+    backend = kernel_options.get("BACKEND")
+    flydsl = backend == "FLYDSL" or (isinstance(backend, tuple) and "FLYDSL" in backend)
     for key in list(kernel_options):
         prefix, _, name = key.partition("_")
         if prefix not in ("fwd", "bwd"):
@@ -2327,10 +2334,26 @@ def _apply_kernel_options(
 
     if "BACKEND" in kernel_options:
         valid_backends = typing.get_args(_Backend)
-        if kernel_options["BACKEND"] not in valid_backends:
+        backend = kernel_options["BACKEND"]
+        if isinstance(backend, (list, tuple)):
+            backend = kernel_options["BACKEND"] = tuple(backend)
+            invalid = [b for b in backend if b not in valid_backends]
+            if invalid:
+                raise ValueError(
+                    f"Invalid BACKEND value '{invalid[0]}'. "
+                    f"Must be one of {valid_backends}"
+                )
+            if len(backend) < 2 or len(set(backend)) != len(backend):
+                raise ValueError(
+                    f"A BACKEND tuple must list two or more distinct backends, got {backend}"
+                )
+            if "FLASH" in backend:
+                raise ValueError(
+                    f"BACKEND='FLASH' cannot be part of a BACKEND tuple, got {backend}"
+                )
+        elif backend not in valid_backends:
             raise ValueError(
-                f"Invalid BACKEND value '{kernel_options['BACKEND']}'. "
-                f"Must be one of {valid_backends}"
+                f"Invalid BACKEND value '{backend}'. Must be one of {valid_backends}"
             )
 
     for name, num_xccs in kernel_options.items():

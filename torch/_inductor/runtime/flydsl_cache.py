@@ -295,30 +295,6 @@ class FlyDSLHostLauncher:
             self._launch.compile(*args, **kwargs)  # type: ignore[attr-defined]
 
 
-def fill_flydsl_capture_table(
-    launchers: Sequence[LazyFlyDSLLauncher],
-    slots: int,
-    table: Any,
-    captures: Sequence[Any],
-    stream: Any,
-    *,
-    compiler: Callable[..., Any],
-    tensor_converter: Callable[[Any], Any],
-    runtime_layout: bool = False,
-) -> None:
-    """Write capture base addresses to ``table``; launcher ``i`` takes
-    ``(table, *captures[i * slots:][:slots], stream)`` padded with ``table``."""
-    for first, launcher in zip(range(0, len(captures), slots), launchers, strict=True):
-        chunk = tuple(captures[first : first + slots])
-        run_flydsl_template(
-            launcher.get(table.device),
-            (table, *chunk, *(table,) * (slots - len(chunk)), stream),
-            compiler=compiler,
-            tensor_converter=tensor_converter,
-            runtime_layout=runtime_layout,
-        )
-
-
 def precompile_flydsl_template(
     kernel: Callable[..., Any],
     tensor_names: Sequence[str],

@@ -8,7 +8,7 @@ import copy
 import dataclasses
 import functools
 import hashlib
-import os
+import importlib.util
 import re
 import weakref
 from typing import Any, TYPE_CHECKING
@@ -33,14 +33,9 @@ from torch.utils._sympy.functions import (
 
 from ...ir import ComputedBuffer, InputBuffer
 from ...virtualized import V
-from ..common import CSE, IndentedBuffer, PythonPrinter, ValueRanges
+from ..common import CSE, CSEVariable, IndentedBuffer, PythonPrinter, ValueRanges
 from .flydsl_kernel import FlyDSLTemplateKernel
-from .flydsl_op_overrides import (
-    FlyDSLCSEVariable,
-    FlyDSLOpOverrides,
-    RUNTIME_ALIAS,
-    RUNTIME_MODULE,
-)
+from .flydsl_ops import FlyDSLOps, FlyDSLValue, RUNTIME_ALIAS, RUNTIME_MODULE
 from .flydsl_template import FlyDSLTemplate
 
 
@@ -74,6 +69,87 @@ _PRINTABLE = (
     PythonMod,
     ToFloat,
 )
+
+
+class FlyDSLCSEVariable(CSEVariable):
+    """A FlyDSL value; ``index_expr`` names the coordinate it was loaded from."""
+
+    def __init__(self, name, bounds, dtype=None, shape=None) -> None:
+        super().__init__(name, bounds, dtype)
+        self.index_expr: sympy.Expr | None = None
+        self.shape = shape
+
+    def __repr__(self) -> str:
+        return str(self.name)
+
+
+# Mods compute in 32 bits, so casts to these would silently narrow.
+_WIDE_DTYPES = (torch.int64, torch.uint32, torch.uint64, torch.float64)
+
+
+class FlyDSLModOps(FlyDSLOps):
+    """The pointwise ops of flex mods, which compute floats in f32, integers in
+    i32 (narrower ones wrap to their range) and booleans in i1."""
+
+    def emit(self, line: str, dtype: torch.dtype) -> Any:
+        kernel = getattr(V, "kernel", None)
+        if kernel is None or not hasattr(kernel, "cse"):
+            return FlyDSLValue(line, dtype)
+        return kernel.cse.generate(
+            kernel.body, line, dtype=dtype, bounds=ValueRanges.unknown()
+        )
+
+    def compute_dtype(self, dtype: torch.dtype) -> torch.dtype:
+        if dtype is torch.bool:
+            return dtype
+        return torch.float32 if dtype.is_floating_point else torch.int32
+
+    def constant(self, value: Any, dtype: torch.dtype) -> Any:
+        info = torch.iinfo(torch.int32)
+        if (
+            not dtype.is_floating_point
+            and dtype is not torch.bool
+            and not info.min <= int(value) <= info.max
+        ):
+            raise NotImplementedError(
+                f"score_mod int constant {value} does not fit the int32 the mods "
+                "compute in"
+            )
+        return super().constant(value, dtype)
+
+    def _check_width(self, dtype: torch.dtype) -> None:
+        if dtype in _WIDE_DTYPES:
+            raise NotImplementedError(
+                f"FlyDSL flex score_mods compute in 32 bits; got a cast to {dtype}"
+            )
+
+    def to_dtype(
+        self,
+        x: Any,
+        dtype: torch.dtype,
+        src_dtype: torch.dtype | None = None,
+        use_compute_types: bool = True,
+    ) -> Any:
+        self._check_width(dtype)
+        x = super().to_dtype(x, dtype, src_dtype, use_compute_types)
+        return self.cast(x, self.compute_dtype(dtype))
+
+    def to_dtype_bitcast(
+        self, x: Any, dtype: torch.dtype, src_dtype: torch.dtype
+    ) -> Any:
+        self._check_width(dtype)
+        self._check_width(src_dtype)
+        x = super().to_dtype_bitcast(x, dtype, src_dtype)
+        return self.cast(x, self.compute_dtype(dtype))
+
+    def index_expr(self, expr: sympy.Expr, dtype: torch.dtype) -> Any:
+        rendered = V.kernel.kexpr(V.kernel.rename_indexing(expr))
+        if dtype.is_floating_point:
+            return self.emit(f"{RUNTIME_ALIAS}.to_f32({rendered})", torch.float32)
+        return self.emit(f"{RUNTIME_ALIAS}.to_i32({rendered})", torch.int32)
+
+    def masked(self, mask: Any, body: Any, other: Any) -> Any:
+        raise NotImplementedError("masked loads are not supported in FlyDSL flex mods")
 
 
 class UnprintableExpr(NotImplementedError):
@@ -146,8 +222,13 @@ flydsl_pexpr = FlyDSLPrinter().doprint
 @functools.cache
 def _runtime_source_hash() -> str:
     # FlyDSL's JIT cache does not see the shim the generated mods call into.
-    path = os.path.join(os.path.dirname(__file__), "flydsl_mod_runtime.py")
-    with open(path, "rb") as f:
+    try:
+        spec = importlib.util.find_spec(RUNTIME_MODULE)
+    except ModuleNotFoundError:
+        spec = None
+    if spec is None or spec.origin is None:
+        return ""
+    with open(spec.origin, "rb") as f:
         return hashlib.sha256(f.read()).hexdigest()
 
 
@@ -177,7 +258,7 @@ def flydsl_runtime_scalars() -> dict[tuple[sympy.Expr, torch.device], Any]:
 class FlyDSLFlexTemplateKernel(FlyDSLTemplateKernel):
     """FlyDSL template kernel that inlines lowered score_mod subgraphs."""
 
-    overrides = FlyDSLOpOverrides  # type: ignore[assignment]
+    overrides = FlyDSLModOps  # type: ignore[assignment]
 
     def __init__(
         self,
@@ -508,7 +589,7 @@ class ModificationWrapperFlyDSL(V.WrapperHandler):  # type: ignore[name-defined]
         subgraph_number: int,
         fixed_inputs: dict[str, str],
     ):
-        super().__init__(FlyDSLOpOverrides())
+        super().__init__(FlyDSLModOps())
         self.name = f"FlyDSLPlaceholderSubstitution_{subgraph_number}"
         self.kernel = kernel
         self.fixed_inputs = dict(fixed_inputs)
@@ -528,7 +609,10 @@ class ModificationWrapperFlyDSL(V.WrapperHandler):  # type: ignore[name-defined]
             value = self.fixed_inputs[name]
             dtype = torch.int32 if name in _COORDINATES else torch.float32
             result = self.kernel.cse.generate(
-                self.kernel.body, value, bounds=ValueRanges.unknown(), dtype=dtype
+                self.kernel.body,
+                f"fx.{'Int32' if dtype == torch.int32 else 'Float32'}({value})",
+                bounds=ValueRanges.unknown(),
+                dtype=dtype,
             )
             if isinstance(result, FlyDSLCSEVariable) and dtype == torch.int32:
                 from ...utils import sympy_index_symbol
@@ -552,11 +636,15 @@ class ModificationWrapperFlyDSL(V.WrapperHandler):  # type: ignore[name-defined]
         reader_args = list(coord_names)
         for position, expr in overrides.items():
             reader_args[position] = f"{RUNTIME_ALIAS}.to_i32({expr})"
+        read = f"aux[{slot}]({', '.join(reader_args)})"
+        # Captures read as f32, except int64 ones, which read exactly.
+        if buffer.get_dtype() == torch.int64:
+            read = f"{RUNTIME_ALIAS}.to_i32({read})"
+            dtype = torch.int32
+        else:
+            dtype = torch.float32
         return self.kernel.cse.generate(
-            self.kernel.body,
-            f"aux[{slot}]({', '.join(reader_args)})",
-            dtype=torch.float32,
-            bounds=ValueRanges.unknown(),
+            self.kernel.body, read, dtype=dtype, bounds=ValueRanges.unknown()
         )
 
     def store(self, name, index, value, mode=None):
@@ -577,33 +665,42 @@ class ModificationWrapperFlyDSL(V.WrapperHandler):  # type: ignore[name-defined]
             index_expr is None
             or not V.graph.sizevars.statically_known_geq(index_expr, 0)
         ):
-            wrapped = self.kernel.cse.newvar(dtype=torch.int32)
+            ops = self._inner
+            index = ops.cast(index_var, torch.int32)
             size = self.kernel.rename_indexing(V.graph.sizevars.simplify(size))
-            size_expr = f"{RUNTIME_ALIAS}.to_i32({self.kernel.kexpr(size)})"
-            self.kernel.body.writeline(
-                f"{wrapped} = {RUNTIME_ALIAS}.where("
-                f"{RUNTIME_ALIAS}.lt({index_var}, {RUNTIME_ALIAS}.const_i32(0)), "
-                f"{RUNTIME_ALIAS}.add({index_var}, {size_expr}), {index_var})"
+            size_var = ops.emit(
+                f"{RUNTIME_ALIAS}.to_i32({self.kernel.kexpr(size)})", torch.int32
+            )
+            wrapped = ops.where(
+                ops.lt(index, ops.constant(0, torch.int32)),
+                ops.add(index, size_var),
+                index,
             )
             return sympy_index_symbol(str(wrapped))
-
-        for expr, var in self.kernel.cse._cache.items():
-            if var is index_var and isinstance(expr, str) and expr.isidentifier():
-                return sympy_index_symbol(expr)
-        return sympy_index_symbol(str(index_var))
+        if index_expr is not None:
+            return index_expr
+        return sympy_index_symbol(str(self._inner.cast(index_var, torch.int32)))
 
 
 class _ModOpProbe(ModificationWrapperFlyDSL):
     """Runs a mod's ops on stand-in reads, without a kernel."""
 
     def __init__(self) -> None:
-        V.WrapperHandler.__init__(self, FlyDSLOpOverrides())
+        V.WrapperHandler.__init__(self, FlyDSLModOps())
 
-    def load(self, name: str, index: sympy.Expr) -> str:
-        return "x"
+    def load(self, name: str, index: sympy.Expr) -> FlyDSLValue:
+        if name in _COORDINATES:
+            return FlyDSLValue(name, torch.int32)
+        try:
+            dtype = V.graph.get_dtype(name)
+        except (AttributeError, KeyError):
+            dtype = None
+        if dtype == torch.int64:
+            return FlyDSLValue("x", torch.int32)
+        return FlyDSLValue("x", torch.float32)
 
-    def index_expr(self, expr: sympy.Expr, dtype: torch.dtype) -> str:
-        return "i"
+    def index_expr(self, expr: sympy.Expr, dtype: torch.dtype) -> FlyDSLValue:
+        return FlyDSLValue("i", torch.int32)
 
     def indirect_indexing(self, index_var, size, check=True, wrap_neg=True):
         return sympy.Integer(0)

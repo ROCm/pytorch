@@ -1597,6 +1597,7 @@ test_inductor_pallas() {
 
 test_inductor_flydsl() {
   install_flydsl
+  install_flykernels
   (
     cd test
     python3 - <<'PY'
@@ -1624,6 +1625,12 @@ if not flydsl_utils.runtime_available():
     raise RuntimeError(f"FlyDSL runtime is unavailable: {reason}")
 version = importlib.metadata.version("flydsl")
 print(f"FlyDSL {version} runtime available on {arch}")
+from torch._inductor.kernel.flex import flydsl_kernels
+
+reason = flydsl_kernels.unavailable_reason()
+if reason is not None:
+    raise RuntimeError(f"FlyDSL flex kernels are unavailable: {reason}")
+print(f"flykernels {importlib.metadata.version('flykernels')} available")
 PY
   )
   python test/run_test.py --include \

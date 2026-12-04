@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import math
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -101,7 +102,9 @@ def _sanitize_kernel_options_for_triton(
     to avoid passing to triton constexpr dict
     """
     sanitized = dict(kernel_options)
-    backend = cast(_Backend, sanitized.pop("BACKEND", "AUTO"))
+    backend = _resolve_backend(sanitized.pop("BACKEND", "AUTO"))
+    if backend != "FLYDSL":
+        sanitized = {k: v for k, v in sanitized.items() if "FLYDSL_" not in k}
     return sanitized, backend
 
 
@@ -112,6 +115,27 @@ def _check_out_dtype_supported(
         raise NotImplementedError(
             f"flex_attention out_dtype={out_dtype} is not supported with BACKEND='{backend}'."
         )
+
+
+def _resolve_backend(backend: _Backend | Sequence[_Backend]) -> _Backend:
+    """Pick the first usable backend of a BACKEND tuple; FLYDSL is dropped with
+    a warning when its optional packages are missing. A deserialized export
+    graph carries the tuple as a list."""
+    if isinstance(backend, str):
+        return cast(_Backend, backend)
+    candidates = list(backend)
+    if "FLYDSL" in candidates:
+        from . import flydsl_kernels
+
+        if unavailable := flydsl_kernels.unavailable_reason():
+            candidates.remove("FLYDSL")
+            warnings.warn(
+                f"flex_attention BACKEND={tuple(backend)}: dropping FLYDSL because the "
+                f"FlyDSL flex kernels are unavailable ({unavailable}); using "
+                f"BACKEND='{candidates[0]}'.",
+                stacklevel=2,
+            )
+    return candidates[0]
 
 
 def raise_flex_kernel_options_error(

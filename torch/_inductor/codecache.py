@@ -7,6 +7,7 @@ import functools
 import hashlib
 import importlib
 import importlib.resources
+import importlib.util
 import io
 import itertools
 import json
@@ -184,6 +185,7 @@ class SystemVersionInfo(TypedDict, total=False):
     triton: str | None
     cuda: str
     hip: str | None
+    flykernels: str
 
 
 class SystemCacheInfo(TypedDict, total=False):
@@ -357,6 +359,28 @@ def triton_key() -> str | None:
     return None
 
 
+@functools.cache
+def flykernels_key() -> str | None:
+    """A hash of the installed flykernels sources, or None without them.
+
+    FlyDSL FlexAttention lowers through flykernels' planning, so a cached graph
+    holds choices an upgraded flykernels may make differently.
+    """
+    try:
+        spec = importlib.util.find_spec("flykernels")
+    except (ImportError, ValueError):
+        return None
+    if spec is None or not spec.submodule_search_locations:
+        return None
+    digest = hashlib.sha256()
+    for location in spec.submodule_search_locations:
+        root = Path(location)
+        for path in sorted(root.rglob("*.py")):
+            digest.update(str(path.relative_to(root)).encode())
+            digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
 class CacheBase:
     @staticmethod
     @functools.cache
@@ -378,6 +402,8 @@ class CacheBase:
                 device_info["name"] = device_properties.gcnArchName
                 device_info["xcc_count"] = getattr(device_properties, "xcc_count", None)
                 version_info["hip"] = torch.version.hip
+                if flykernels := flykernels_key():
+                    version_info["flykernels"] = flykernels
             hash_input["device"] = device_info
         except (AssertionError, RuntimeError):
             # If CUDA is not installed, omit CUDA/HIP-specific device information.

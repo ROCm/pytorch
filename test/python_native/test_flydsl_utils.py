@@ -168,7 +168,7 @@ class TestFlyDSLVersionGate(TestCase):
             return_value=(True, version),
         )
 
-    @parametrize("version", ("0.3.0", "0.3.1", "0.3.5", "0.3.0.post1"))
+    @parametrize("version", ("0.3.0", "0.3.1", "0.3.5", "0.3.0.post1", "0.5.5"))
     def test_stable_supported_releases_are_accepted(self, version):
         with self._with_version(Version(version)):
             self.assertTrue(flydsl_utils._version_is_ok())
