@@ -453,12 +453,13 @@ jobs:
           }
 
           # Determine which archs from $1 have at least one ROCm test check-run
-          # present in ROCM_CHECK_RUNS. Sets READY (space separated) and
-          # NOT_READY_NOTES (per-arch reasons for the ones still missing shards).
+          # present in ROCM_CHECK_RUNS. Sets READY (space separated),
+          # NOT_READY_NOTES (per-arch reasons for the ones still missing shards)
+          # and DROPPED_NOTES (archs left out because none of their shards ran).
           # Sets globals for the same subshell reason as archs_that_ran.
           archs_with_shards() {
-            local run_archs="$1" arch regex total ready="" notes=""
-            local arch_run_ids arch_check_runs
+            local run_archs="$1" arch regex total ready="" notes="" dropped=""
+            local arch_run_ids arch_check_runs ran
             local supplemental_wf supplemental_runs expected actual
             for arch in $run_archs; do
               regex=$(echo "$ARCH_JOBNAME_REGEX_MAP" | jq -r --arg a "$arch" '.[$a] // ""')
@@ -475,6 +476,15 @@ jobs:
               total=$(echo "$arch_check_runs" | jq 'length')
               if [ "$total" -eq 0 ]; then
                 notes="$notes $arch:workflow-run-no-shards-yet"
+                continue
+              fi
+              # Shards that never got a runner (e.g. rx7900 queued for hours, then
+              # cancelled) upload nothing; dispatching them fails the whole
+              # combined report, so leave the arch out of this SHA's dispatch.
+              ran=$(echo "$arch_check_runs" | jq \
+                'map(select(.conclusion != "cancelled" and .conclusion != "skipped")) | length')
+              if [ "$ran" -eq 0 ]; then
+                dropped="$dropped $arch:all-${total}-shards-cancelled-or-skipped"
                 continue
               fi
               supplemental_wf=$(echo "$PARITY_CONFIG_JSON" | jq -r \
@@ -498,6 +508,7 @@ jobs:
             done
             READY=$(echo "$ready" | xargs)
             NOT_READY_NOTES=$(echo "$notes" | xargs)
+            DROPPED_NOTES=$(echo "$dropped" | xargs)
           }
 
           # Evaluate one trunk SHA and dispatch parity.yml when it is ready and
@@ -618,12 +629,12 @@ jobs:
               return 0
             fi
             if [ -z "$READY" ]; then
-              echo "[$short] $date  ROCm workflows ran ($RUN_ARCHS) but no in-scope arches are ready"
+              echo "[$short] $date  ROCm workflows ran ($RUN_ARCHS) but no in-scope arches are ready (dropped: ${DROPPED_NOTES:-none})"
               return 0
             fi
 
             arch_dispatch=$(echo "$READY" | sed 's/ /, /g')
-            echo "[$short] READY archs: '$(echo "$READY" | tr ' ' ',')' (committed $date; not-run: ${NOT_RUN_NOTES:-none}; excluded-configs: ${cuda_missing:-none})"
+            echo "[$short] READY archs: '$(echo "$READY" | tr ' ' ',')' (committed $date; not-run: ${NOT_RUN_NOTES:-none}; dropped: ${DROPPED_NOTES:-none}; excluded-configs: ${cuda_missing:-none})"
             echo "[$short] dispatching for: '$(echo "$READY" | tr ' ' ',')'${EXCLUDE_FLAGS:+ (excluding${cuda_missing:+ }$cuda_missing)}"
 
             if [ "$DRY_RUN" = "true" ]; then
