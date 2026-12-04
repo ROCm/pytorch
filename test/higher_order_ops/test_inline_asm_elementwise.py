@@ -12,7 +12,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
-from torch._higher_order_ops.inline_asm_elementwise import inline_asm_elementwise
+from torch._higher_order_ops.inline_asm_elementwise import (
+    _parse_constraints,
+    inline_asm_elementwise,
+)
 from torch.testing._internal.common_cuda import evaluate_gfx_arch_within, SM70OrLater
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
@@ -435,6 +438,14 @@ class TestInlineAsmElementwise(TestCase):
         expected = tc.approx_fn(*inputs)
 
         self.assertEqual(result.float(), expected.float(), atol=1e-5, rtol=1e-5)
+
+
+class TestParseConstraints(TestCase):
+    def test_clobbers_are_not_inputs(self):
+        self.assertEqual(_parse_constraints("=v,v,v"), (1, 2))
+        self.assertEqual(_parse_constraints("=v,v,v,~{v0}"), (1, 2))
+        self.assertEqual(_parse_constraints("=v, v, ~{v0}, ~{v1}"), (1, 1))
+        self.assertEqual(_parse_constraints("=r,=r,r,~{memory}"), (2, 1))
 
 
 @unittest.skipIf(not TEST_CUDA, "CUDA not available")

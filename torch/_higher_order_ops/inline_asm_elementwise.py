@@ -16,6 +16,9 @@ __all__ = ["inline_asm_elementwise"]
 
 def _parse_constraints(constraints: str) -> tuple[int, int]:
     parts = [p.strip() for p in constraints.split(",")]
+    # Clobbers such as "~{v0}" name registers the asm overwrites; they do not
+    # bind an operand.
+    parts = [p for p in parts if not p.startswith("~")]
     n_outputs = sum(1 for p in parts if p.startswith("="))
     n_inputs = len(parts) - n_outputs
     return n_outputs, n_inputs
@@ -253,6 +256,11 @@ def _inline_asm_dense(*inputs, asm_str, constraints, dtype, is_pure, pack):
     if pack > 1 or isinstance(dtype, tuple):
         raise RuntimeError(
             "inline_asm_elementwise requires torch.compile for pack > 1 or multiple outputs"
+        )
+
+    if "~" in constraints:
+        raise RuntimeError(
+            "inline_asm_elementwise requires torch.compile for clobber constraints"
         )
 
     n_outputs, n_inputs = _parse_constraints(constraints)
