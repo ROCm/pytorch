@@ -83,13 +83,6 @@ jobs:
                 python3-venv \
               && rm -rf /var/lib/apt/lists/*
 
-          # Install all ROCm packages from repo.amd.com; devel is not on download.pytorch.org.
-          # device-all pulls kernels for every supported gfx target.
-          RUN python3 -m venv "${VIRTUAL_ENV}" \
-              && python -m pip install --no-cache-dir \
-                --index-url "${ROCM_PACKAGE_INDEX_URL}" \
-                "rocm[libraries,devel,device-all]==${ROCM_VERSION}.*"
-
           # Install PyTorch packages from download.pytorch.org.
           RUN python -m pip install --no-cache-dir \
                 --index-url "${TORCH_PACKAGE_INDEX_URL}" \
