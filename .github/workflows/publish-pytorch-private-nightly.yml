@@ -10,16 +10,21 @@ on:
         type: string
         default: "nightly"
       rocm_version:
-        description: "ROCm version used for PyTorch nightly wheels and ROCm devel packages"
+        description: "ROCm version used for PyTorch nightly wheels and ROCm base packages"
         type: string
         default: "10.0"
       push_tag:
         description: "Primary Docker Hub tag"
         type: string
         default: "latest"
+      rebuild_base:
+        description: "Rebuild and push the ROCm base image before building the nightly image"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+
 
 env:
   REGISTRY: docker.io
@@ -30,7 +35,7 @@ env:
   TORCH_PACKAGE_INDEX_URL: https://download.pytorch.org/whl/nightly/rocm${{ inputs.rocm_version || '10.0' }}/
   ROCM_PACKAGE_INDEX_URL: https://stable.repo.amd.com/rocm/whl-next/
   PUSH_TAG: ${{ inputs.push_tag || 'latest' }}
-  BASE_IMAGE: ubuntu:24.04
+  BASE_IMAGE: public.ecr.aws/ubuntu/ubuntu:24.04
 
 jobs:
   publish:
@@ -48,25 +53,19 @@ jobs:
           echo "short_sha=${sha:0:7}" >> "$GITHUB_OUTPUT"
           echo "Resolved ${PYTORCH_REPO}:${PYTORCH_BRANCH} -> ${sha}"
 
-      - name: Generate Dockerfile
+      - name: Generate Dockerfiles
         run: |
-          cat > Dockerfile <<'EOF'
-          ARG BASE_IMAGE=ubuntu:24.04
+          cat > Dockerfile.base <<'EOF_BASE'
+          ARG BASE_IMAGE=public.ecr.aws/ubuntu/ubuntu:24.04
           FROM ${BASE_IMAGE}
 
-          ARG TORCH_PACKAGE_INDEX_URL
           ARG ROCM_PACKAGE_INDEX_URL
           ARG ROCM_VERSION
-          ARG PYTORCH_REPO
-          ARG PYTORCH_BRANCH
-          ARG PYTORCH_SHA
 
           ENV DEBIAN_FRONTEND=noninteractive
           ENV PIP_NO_CACHE_DIR=1
           ENV VIRTUAL_ENV=/opt/venv
           ENV PATH="/opt/venv/bin:${PATH}"
-          ENV PYTORCH_SRC_DIR=/root/pytorch
-          # install_rocm.sh uses bash printf %q; Docker's default /bin/sh (dash) rejects it.
           SHELL ["/bin/bash", "-c"]
 
           RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -83,17 +82,10 @@ jobs:
                 python3-venv \
               && rm -rf /var/lib/apt/lists/*
 
-          # Install all ROCm packages from repo.amd.com; devel is not on download.pytorch.org.
-          # device-all pulls kernels for every supported gfx target.
           RUN python3 -m venv "${VIRTUAL_ENV}" \
               && python -m pip install --no-cache-dir \
                 --index-url "${ROCM_PACKAGE_INDEX_URL}" \
                 "rocm[libraries,devel,device-all]==${ROCM_VERSION}.*"
-
-          # Install PyTorch packages from download.pytorch.org.
-          RUN python -m pip install --no-cache-dir \
-                --index-url "${TORCH_PACKAGE_INDEX_URL}" \
-                torch torchvision torchaudio
 
           RUN ROCM_HOME="$(rocm-sdk path --root)" \
               && ROCM_BIN="$(rocm-sdk path --bin)" \
@@ -107,8 +99,28 @@ jobs:
               } > /etc/rocm_env.sh \
               && echo "source /etc/rocm_env.sh" >> /etc/bash.bashrc \
               && if [[ -e /etc/bashrc ]]; then echo "source /etc/rocm_env.sh" >> /etc/bashrc; fi
+          EOF_BASE
 
-          # Use the expanded form of ~/pytorch inside the image.
+          cat > Dockerfile <<'EOF_IMAGE'
+          ARG PYTORCH_BASE_IMAGE
+          FROM ${PYTORCH_BASE_IMAGE}
+
+          ARG TORCH_PACKAGE_INDEX_URL
+          ARG PYTORCH_REPO
+          ARG PYTORCH_BRANCH
+          ARG PYTORCH_SHA
+
+          ENV PYTORCH_SRC_DIR=/root/pytorch
+          SHELL ["/bin/bash", "-c"]
+
+          RUN source /etc/rocm_env.sh \
+              && python -m pip install --no-cache-dir \
+                --index-url "${TORCH_PACKAGE_INDEX_URL}" \
+                torch numpy pillow \
+              && python -m pip install --no-cache-dir --no-deps \
+                --index-url "${TORCH_PACKAGE_INDEX_URL}" \
+                torchvision torchaudio
+
           RUN mkdir -p "$(dirname "${PYTORCH_SRC_DIR}")" \
               && git clone --depth 1 --filter=blob:none --branch "${PYTORCH_BRANCH}" \
                    "https://github.com/${PYTORCH_REPO}.git" "${PYTORCH_SRC_DIR}" \
@@ -118,25 +130,62 @@ jobs:
               && git rev-parse HEAD > .pytorch-source-sha \
               && rm -rf .git
 
+          RUN source /etc/rocm_env.sh \
+              && cd /tmp \
+              && python3 -c 'import torch, torchaudio, torchvision; print("torch", torch.__version__); print("torchvision", torchvision.__version__); print("torchaudio", torchaudio.__version__); print("hip", torch.version.hip); print("rocm", torch.version.rocm)' \
+              && test "$(cat "${PYTORCH_SRC_DIR}/.pytorch-source-sha")" = "${PYTORCH_SHA}" \
+              && test ! -d "${PYTORCH_SRC_DIR}/.git"
+
           WORKDIR ${PYTORCH_SRC_DIR}
-          EOF
+          EOF_IMAGE
 
       - name: Generate tags
         id: tags
         run: |
           date="$(date -u +%Y%m%d)"
+          base="${REGISTRY}/${IMAGE_NAME}:base-rocm${ROCM_VERSION}"
+          echo "base=${base}" >> "$GITHUB_OUTPUT"
           echo "primary=${PUSH_TAG}" >> "$GITHUB_OUTPUT"
           echo "dated=${date}-${{ steps.resolve.outputs.short_sha }}" >> "$GITHUB_OUTPUT"
 
-      - name: Build Docker image
+      - name: Log in to Docker Hub
+        if: github.event_name == 'schedule' || inputs.rebuild_base
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_TOKEN }}
+
+      - name: Build or verify ROCm base image
+        run: |
+          base="${{ steps.tags.outputs.base }}"
+          if docker buildx imagetools inspect "${base}" >/dev/null 2>&1 && [[ "${{ inputs.rebuild_base || 'false' }}" != "true" ]]; then
+            echo "Using existing base image: ${base}"
+            exit 0
+          fi
+          if [[ "${{ github.event_name }}" != "schedule" && "${{ inputs.rebuild_base || 'false' }}" != "true" ]]; then
+            echo "Base image ${base} is missing. Re-run with rebuild_base=true or wait for a scheduled build." >&2
+            exit 1
+          fi
+          docker buildx build --progress=plain --push \
+            --file Dockerfile.base \
+            --build-arg "BASE_IMAGE=${BASE_IMAGE}" \
+            --build-arg "ROCM_PACKAGE_INDEX_URL=${ROCM_PACKAGE_INDEX_URL}" \
+            --build-arg "ROCM_VERSION=${ROCM_VERSION}" \
+            --tag "${base}" \
+            .
+
+      - name: Build and optionally push Docker image
         run: |
           primary="${REGISTRY}/${IMAGE_NAME}:${{ steps.tags.outputs.primary }}"
           dated="${REGISTRY}/${IMAGE_NAME}:${{ steps.tags.outputs.dated }}"
-          docker build --progress=plain \
-            --build-arg "BASE_IMAGE=${BASE_IMAGE}" \
+          output_args=()
+          if [[ "${{ github.event_name }}" == "schedule" ]]; then
+            output_args=(--push)
+          fi
+
+          docker buildx build --progress=plain \
+            --build-arg "PYTORCH_BASE_IMAGE=${{ steps.tags.outputs.base }}" \
             --build-arg "TORCH_PACKAGE_INDEX_URL=${TORCH_PACKAGE_INDEX_URL}" \
-            --build-arg "ROCM_PACKAGE_INDEX_URL=${ROCM_PACKAGE_INDEX_URL}" \
-            --build-arg "ROCM_VERSION=${ROCM_VERSION}" \
             --build-arg "PYTORCH_REPO=${PYTORCH_REPO}" \
             --build-arg "PYTORCH_BRANCH=${PYTORCH_BRANCH}" \
             --build-arg "PYTORCH_SHA=${{ steps.resolve.outputs.sha }}" \
@@ -144,41 +193,13 @@ jobs:
             --label "pytorch.branch=${PYTORCH_BRANCH}" \
             --label "pytorch.commit=${{ steps.resolve.outputs.sha }}" \
             --label "torch.package_index=${TORCH_PACKAGE_INDEX_URL}" \
+            --label "rocm.base_image=${{ steps.tags.outputs.base }}" \
             --label "rocm.package_index=${ROCM_PACKAGE_INDEX_URL}" \
             --label "rocm.version=${ROCM_VERSION}" \
             --tag "${primary}" \
             --tag "${dated}" \
+            "${output_args[@]}" \
             .
-
-      - name: Validate image
-        run: |
-          primary="${REGISTRY}/${IMAGE_NAME}:${{ steps.tags.outputs.primary }}"
-          docker run --rm "${primary}" bash -lc '
-            set -e
-            source /etc/rocm_env.sh
-            cd /tmp
-            python3 - <<PY
-          import torch
-          print("torch", torch.__version__)
-          print("hip", torch.version.hip)
-          print("rocm", torch.version.rocm)
-          PY
-            test "$(cat "${PYTORCH_SRC_DIR}/.pytorch-source-sha")" = "${{ steps.resolve.outputs.sha }}"
-            test ! -d "${PYTORCH_SRC_DIR}/.git"
-          '
-
-      - name: Log in to Docker Hub
-        if: github.event_name == 'schedule'
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_TOKEN }}
-
-      - name: Push Docker image
-        if: github.event_name == 'schedule'
-        run: |
-          docker push "${REGISTRY}/${IMAGE_NAME}:${{ steps.tags.outputs.primary }}"
-          docker push "${REGISTRY}/${IMAGE_NAME}:${{ steps.tags.outputs.dated }}"
 
       - name: Summary
         if: always()
@@ -191,6 +212,7 @@ jobs:
             echo "| pytorch source | \`${PYTORCH_REPO}:${PYTORCH_BRANCH}\` |"
             echo "| source commit | \`${{ steps.resolve.outputs.sha }}\` |"
             echo "| ROCm version | \`${ROCM_VERSION}\` |"
+            echo "| ROCm base image | \`${{ steps.tags.outputs.base }}\` |"
             echo "| torch package index | \`${TORCH_PACKAGE_INDEX_URL}\` |"
             echo "| ROCm package index | \`${ROCM_PACKAGE_INDEX_URL}\` |"
             if [[ "${{ github.event_name }}" == "schedule" ]]; then
