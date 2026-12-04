@@ -9,10 +9,12 @@ import sympy
 import torch
 from torch._inductor.runtime.runtime_utils import next_power_of_2
 from torch._inductor.scheduler import MixOrderReduction
+from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.value_ranges import bound_sympy
 
-from . import config
+from . import config, ir
 from .codecache import write_text
+from .dependencies import MemoryDep
 from .heuristics.template import get_template_heuristic
 from .heuristics.template.triton import (
     _origami_enabled,
@@ -45,8 +47,6 @@ if TYPE_CHECKING:
     from .codegen.triton import TritonKernel
     from .ir import ChoiceCaller
     from .kernel_template_choice import KernelTemplateChoice
-
-    from torch.utils._ordered_set import OrderedSet  # isort: skip
 
 
 if TYPE_CHECKING or not config.is_fbcode():
@@ -499,6 +499,110 @@ class InductorChoices:
         return V.graph.sizevars.statically_known_leq(
             features.reduction_numel, threshold
         )  # type: ignore[arg-types]
+
+    @staticmethod
+    def resource_based_persistent_reduction(
+        features: SIMDKernelFeatures, cooperative_reduction: bool
+    ) -> bool:
+        from .utils import device_supports_fp64
+
+        if (
+            not config.triton.persistent_reductions
+            or features.get_reduction_hint() != ReductionHint.INNER
+            or cooperative_reduction
+            or config.triton.multi_kernel
+            or config.deterministic
+            or config.batch_invariant
+            or torch.are_deterministic_algorithms_enabled()
+            or not isinstance(features.numel, (int, sympy.Integer))
+            or not isinstance(features.reduction_numel, (int, sympy.Integer))
+        ):
+            return False
+        device = V.graph.get_current_device_or_throw()
+        if device.type not in ("cuda", "xpu"):
+            return False
+        if (
+            config.triton.resource_based_persistent_reductions is None
+            and not config.resource_based_persistent_reductions_default(device)
+        ):
+            return False
+        props = DeviceProperties.create(device)
+        registers = props.regs_per_multiprocessor
+        processors = props.multi_processor_count
+        rows = int(features.numel)
+        width = int(features.reduction_numel)
+        if not registers or processors <= 0 or rows <= 0 or width > 32768:
+            return False
+
+        # A persistent normalized row can reuse its input for the epilogue.
+        # Require enough work per lane and a grid covering at least 1/8 of the CUs.
+        if not props.warp_size or width < 64 * props.warp_size or 8 * rows < processors:
+            return False
+        reductions = features.reduction_nodes()
+        # Softmax and log-softmax reuse the input row after computing its statistics.
+        online_softmax = any(
+            isinstance(node.node, ir.ComputedBuffer)
+            and node.node.get_reduction_type() == "online_softmax_reduce"
+            and (
+                features.contains_op("exp")
+                or (
+                    features.contains_op("log")
+                    and next_power_of_2(width) >= 128 * props.warp_size
+                    and any(
+                        not user.is_reduction()
+                        and user.group[1][0] == rows * width
+                        and node.get_name() in user.ancestors
+                        for user in features.scheduler_nodes()
+                    )
+                )
+            )
+            for node in reductions
+        )
+        variance = False
+        for node in reductions:
+            if isinstance(node.node, ir.ComputedBuffer):
+                kind = node.node.get_reduction_type()
+                if kind == "welford_combine":
+                    return False
+                if kind == "welford_reduce":
+                    if (
+                        node.node.get_dtype() != torch.float32
+                        or not device_supports_fp64(device)
+                    ):
+                        return False
+                    variance = True
+        if not online_softmax and (
+            width < 128 * props.warp_size
+            or 4 * rows < processors
+            or 4 * width < 3 * next_power_of_2(width)
+            or width % props.warp_size != 0
+            or not features.reuses_row_value()
+        ):
+            return False
+
+        reads = OrderedSet(
+            dep.name
+            for node in features.scheduler_nodes()
+            for dep in node.read_writes.reads
+            if isinstance(dep, MemoryDep)
+        )
+        accumulators = [
+            output.node.get_dtype()
+            for node in reductions
+            for output in node.get_outputs()
+            if not output.is_ordering_only()
+        ]
+        value_bytes = max(
+            [4, *(dtype.itemsize for dtype in accumulators)]
+            + [V.graph.get_dtype(name).itemsize for name in reads]
+        )
+        # Budget a padded row per live input and accumulator, plus two temporaries.
+        row_registers = next_power_of_2(width) * ((value_bytes + 3) // 4)
+        live_rows = (
+            (4 if variance else 2) + max(1, len(reads)) + max(1, len(accumulators))
+        )
+        resident_blocks = min(4, (rows + processors - 1) // processors)
+        return row_registers * live_rows <= registers // resident_blocks
 
     def _inner_reduction_no_split_threshold(
         self,

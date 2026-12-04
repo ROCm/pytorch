@@ -22,6 +22,13 @@ inplace_padding = os.environ.get("TORCHINDUCTOR_INPLACE_PADDING", "1") == "1"
 can_inplace_pad_graph_input = False  # ease testing
 
 
+def resource_based_persistent_reductions_default(device: torch.device) -> bool:
+    return (
+        device.type == "cuda"
+        and torch.cuda.get_device_name(device) == "AMD Instinct MI355X"
+    )
+
+
 def fx_graph_remote_cache_default() -> bool | None:
     return get_tristate_env("TORCHINDUCTOR_FX_GRAPH_REMOTE_CACHE")
 
@@ -2085,6 +2092,11 @@ class triton:
     # "inductor_node": Maps to the node name in the FX graph passed to Inductor
     descriptive_names: Literal["torch", "original_aten", "inductor_node"] = (
         "original_aten"
+    )
+
+    # None selects the MI355X default using the device of the compiled graph.
+    resource_based_persistent_reductions: bool | None = (
+        None if torch.version.hip is not None else False
     )
 
     # use alternate codegen for smaller reductions

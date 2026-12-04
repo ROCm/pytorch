@@ -92,6 +92,7 @@ from torch.testing._internal.common_cuda import (
 from torch.testing._internal.common_device_type import (
     e4m3_type,
     expectedFailureXPU,
+    instantiate_device_type_tests,
     largeTensorTest,
 )
 from torch.testing._internal.common_dtype import (
@@ -343,6 +344,174 @@ def get_post_grad_graph(f, inputs):
         f(*inputs)
     post_grad_graph = "\n".join(log_stream.getvalue().strip().split("\n")[3:]).strip()
     return post_grad_graph
+
+
+class TestPersistentReductionSelection(InductorTestCase):
+    @requires_gpu_and_triton
+    @parametrize(
+        "enabled,rows,width,registers,op,expected",
+        (
+            (True, 64, 8192, 65536, "sum_squares", "reduction"),
+            (True, 64, 8192, 65536, "logsumexp", "reduction"),
+            (True, 64, 8192, 65536, "log_softmax", "persistent_reduction"),
+            (True, 64, 2048, 65536, "log_softmax", "reduction"),
+            (True, 64, 1536, 65536, "softmax", "reduction"),
+            (True, 7, 8192, 65536, "softmax", "reduction"),
+            (False, 64, 8192, 65536, "softmax", "reduction"),
+            (None, 64, 8192, 65536, "softmax", "reduction"),
+            (True, 64, 8192, 65536, "softmax", "persistent_reduction"),
+            (True, 64, 8193, 65536, "softmax", "reduction"),
+            (True, 65, 8192, 65536, "softmax", "reduction"),
+            (True, 64, 8192, None, "softmax", "reduction"),
+        ),
+    )
+    def test_resource_selection(
+        self, device, enabled, rows, width, registers, op, expected
+    ):
+        from torch._inductor.runtime.hints import DeviceProperties
+
+        def fn(t):
+            if op == "softmax":
+                return t.softmax(-1)
+            if op == "log_softmax":
+                return t.log_softmax(-1)
+            if op == "logsumexp":
+                return t.logsumexp(-1)
+            return t.square().sum(-1)
+
+        x = torch.randn(rows, width, device=device)
+        props = DeviceProperties.create(x.device)._replace(
+            regs_per_multiprocessor=registers, multi_processor_count=64, warp_size=32
+        )
+        with (
+            config.patch(
+                {
+                    "triton.resource_based_persistent_reductions": enabled,
+                    "online_softmax": True,
+                    "split_reductions": False,
+                    "triton.persistent_reductions": True,
+                    "triton.multi_kernel": 0,
+                    "triton.cooperative_reductions": False,
+                    "fx_graph_cache": False,
+                }
+            ),
+            patch("torch.cuda.get_device_name", return_value="untested device"),
+            patch(
+                "torch._inductor.choices.DeviceProperties",
+                **{"create.return_value": props},
+            ),
+        ):
+            actual, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        self.assertEqual(actual, fn(x))
+        self.assertIn(f"@triton_heuristics.{expected}(", code)
+        self.assertEqual(code.count("@triton_heuristics."), 1)
+
+    @requires_gpu_and_triton
+    @parametrize(
+        "mode",
+        (
+            "shared",
+            "different",
+            "variance",
+            "missing_warp",
+            "fp16_clip",
+            "fp32_clip",
+            "byte_aligned",
+            "byte_unaligned",
+            "offset",
+            "aligned",
+            "expm1",
+            "erfc",
+        ),
+    )
+    def test_persistent_row_reuse(self, device, mode):
+        from torch._inductor.runtime.hints import DeviceProperties
+
+        def fn(x):
+            if mode in ("offset", "aligned"):
+                return x - x.mean(-1, keepdim=True)
+            if mode == "variance":
+                bound = (x.var(-1, correction=0, keepdim=True) + 1e-5).sqrt()
+                return x.clamp(-bound, bound)
+            if mode in ("expm1", "erfc"):
+                v = x.float().expm1() if mode == "expm1" else x.float().erfc()
+                return v - v.mean(-1, keepdim=True)
+            if mode in ("fp16_clip", "fp32_clip"):
+                v = torch.nn.functional.mish(x.float())
+                bound = v.abs().mean(-1, keepdim=True)
+                return v.clamp(-bound, bound)
+            if mode in ("byte_aligned", "byte_unaligned"):
+                v = x.float().sigmoid()
+                return (v > v.mean(-1, keepdim=True)).to(torch.uint8)
+            lhs = (x.float() * 0.125).exp()
+            rhs = (x.float() * 0.25).exp() if mode == "different" else lhs
+            return rhs - lhs.mean(-1, keepdim=True)
+
+        x = torch.randn(96, 12544, device=device, dtype=torch.float16)
+        if mode in ("byte_aligned", "byte_unaligned"):
+            pitch = 15555 if mode == "byte_unaligned" else 15552
+            x = torch.randn(160, pitch, dtype=torch.float16, device=device)[:, :15552]
+        if mode in ("fp16_clip", "fp32_clip"):
+            x = torch.randn(
+                96,
+                8192,
+                device=device,
+                dtype=torch.float16 if mode == "fp16_clip" else torch.float32,
+            )
+        if mode in ("offset", "aligned"):
+            x = torch.randn(96, 8193, device=device)[:, 1:]
+            if mode == "aligned":
+                x = x.contiguous()
+        if mode == "variance":
+            x = torch.full_like(x, 1e8, dtype=torch.float32)
+        props = DeviceProperties.create(x.device)._replace(
+            regs_per_multiprocessor=131072,
+            multi_processor_count=256,
+            warp_size=None if mode == "missing_warp" else 32,
+        )
+        with (
+            config.patch(
+                {
+                    "triton.resource_based_persistent_reductions": True,
+                    "triton.persistent_reductions": True,
+                    "split_reductions": False,
+                    "triton.cooperative_reductions": False,
+                    "triton.multi_kernel": 0,
+                    "fx_graph_cache": False,
+                }
+            ),
+            patch(
+                "torch._inductor.choices.DeviceProperties",
+                **{"create.return_value": props},
+            ),
+        ):
+            actual, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        self.assertEqual(actual, fn(x))
+        expected = (
+            "persistent_reduction"
+            if mode
+            in (
+                "shared",
+                "variance",
+                "offset",
+                "expm1",
+                "erfc",
+                "fp32_clip",
+                "byte_aligned",
+            )
+            else "reduction"
+        )
+        if mode == "variance":
+            from torch._inductor.utils import device_supports_fp64
+
+            if not device_supports_fp64(x.device):
+                expected = "reduction"
+        self.assertIn(f"@triton_heuristics.{expected}(", code)
+
+
+instantiate_device_type_tests(
+    TestPersistentReductionSelection, globals(), only_for=("cuda", "xpu")
+)
 
 
 class TestCase(InductorTestCase):

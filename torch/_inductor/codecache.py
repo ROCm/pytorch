@@ -1633,6 +1633,18 @@ class FxGraphHashDetails:
         # Also hash on various system info (including the triton compiler version).
         self.torch_version = torch_key()
         self.system_info = CacheBase.get_system()
+        if (
+            config.triton.resource_based_persistent_reductions is None
+            and torch.version.hip
+        ):
+            # HIP system_info identifies the ISA, which multiple GPU models can share.
+            self.persistent_reduction_devices = tuple(
+                index
+                for index in range(torch.cuda.device_count())
+                if config.resource_based_persistent_reductions_default(
+                    torch.device("cuda", index)
+                )
+            )
         self.inductor_config = config.save_config_portable(
             ignore_private_configs=False, readonly_values=True
         )

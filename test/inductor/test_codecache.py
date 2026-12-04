@@ -3380,6 +3380,24 @@ class TestFxGraphCacheHashing(TestCase):
         graph.output(result)
         return torch.fx.GraphModule({}, graph)
 
+    def test_persistent_reduction_default_affects_cache_key(self):
+        gm = torch.fx.symbolic_trace(lambda x: x + 1)
+        inputs = [torch.ones(4)]
+        with (
+            config.patch({"triton.resource_based_persistent_reductions": None}),
+            mock.patch.object(torch.version, "hip", "test"),
+            mock.patch.object(torch.cuda, "device_count", return_value=2),
+            mock.patch.object(torch.cuda, "get_device_name") as name,
+        ):
+            name.side_effect = lambda device: ("AMD Instinct MI355X", "other")[
+                device.index
+            ]
+            first = self._fx_graph_cache_key(gm, inputs)
+            name.side_effect = lambda device: ("other", "AMD Instinct MI355X")[
+                device.index
+            ]
+            self.assertNotEqual(first, self._fx_graph_cache_key(gm, inputs))
+
     def test_cpu_thread_count_affects_cache_key(self):
         def fn(x):
             return x + 1

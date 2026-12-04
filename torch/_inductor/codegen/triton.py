@@ -3279,6 +3279,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     ) -> None:
         self.optimize_mask: bool = optimize_mask
         self.fixed_config = fixed_config
+        self.resource_based_persistence = False
         self.is_combo_kernel: bool = is_combo_kernel
         self.per_subkernel_blocks: bool = per_subkernel_blocks
         super().__init__(tiling, **kwargs)
@@ -3736,9 +3737,23 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         ):
             return True
         features = self.features.with_tiling_scores(self.tiling_scores)
-        return V.choices.should_use_persistent_reduction(
-            features, self.cooperative_reduction
-        )
+        choose = V.choices.should_use_persistent_reduction
+        if choose(features, self.cooperative_reduction):
+            return True
+        if config.triton.resource_based_persistent_reductions is not False:
+            from ..choices import InductorChoices
+
+            if (
+                choose is InductorChoices.should_use_persistent_reduction
+                and not self.is_combo_kernel
+                and self.tiling.keys() == OrderedSet(["x", "r0_"])
+            ):
+                self.resource_based_persistence = (
+                    InductorChoices.resource_based_persistent_reduction(
+                        features, self.cooperative_reduction
+                    )
+                )
+        return self.resource_based_persistence
 
     def want_no_x_dim(self):
         return (
@@ -5512,6 +5527,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     result_var = self.welford_reduce(
                         result_var, reduction_type, value, where_cond, acc_type, dtype
                     )
+                elif self.resource_based_persistence:
+                    # A wide FP32 row sum can overflow or lose the constant-row mean.
+                    wide = ops.to_dtype(value, torch.float64)
+                    stats = self.welford_reduce_fallback(torch.float64, wide)
+                    result_var = tuple(ops.to_dtype(stat, dtype) for stat in stats)
                 else:
                     # For persistent reductions, don't bother with
                     # welford's algorithm since it uses more registers, and
