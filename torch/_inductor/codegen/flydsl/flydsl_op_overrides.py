@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 
 RUNTIME_ALIAS = "fdu"
-RUNTIME_MODULE = "torch._inductor.codegen.flydsl.flydsl_mod_runtime"
+RUNTIME_MODULE = "flydsl.kernels.flex_attention.mod_runtime"
 
 
 class FlyDSLCSEVariable(CSEVariable):

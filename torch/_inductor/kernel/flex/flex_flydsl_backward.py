@@ -1,8 +1,9 @@
 # mypy: allow-untyped-defs
 
+import dataclasses
 import math
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
 import sympy
 
@@ -11,7 +12,6 @@ from torch._dynamo.utils import counters
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 
 from ...codegen.flydsl.flydsl_flex_kernel import FlyDSLFlexTemplate, unsupported_mod_op
-from ...codegen.flydsl.flydsl_utils import runtime_available
 from ...ir import (
     ExternKernel,
     FixedLayout,
@@ -23,19 +23,7 @@ from ...ir import (
 from ...lowering import constant_pad_nd, empty_strided, lowerings, to_dtype, view
 from ...select_algorithm import autotune_select_algorithm
 from ...virtualized import ops, V
-from ..vendored_templates.flydsl.kernels.flex_attn_bwd_utils import (
-    backward_key_rows,
-    backward_single_pass,
-    choose_dq_partitions,
-    classify_mask_traversal,
-    dq_workspace_head_group,
-    MASK_TRAVERSAL_BLOCK_LIST,
-    MASK_TRAVERSAL_UNMASKED,
-    MAX_BUFFER_VIEW_BYTES,
-    MAX_DQ_WORKSPACE_BYTES,
-    MAX_REVERSE_LIST_QUERY_BLOCKS,
-)
-from ..vendored_templates.flydsl.kernels.flex_attn_plan import backward_plan
+from . import flydsl_kernels
 from .common import (
     create_indices_fake,
     create_num_blocks_fake_generator,
@@ -47,40 +35,36 @@ from .common import (
 from .flex_flash_attention import is_trivial_score_graph
 from .flex_flydsl_attention import (
     _bhsd_sizes,
+    _bhsd_spec,
     _BlockStates,
-    _broadcast_kv_batch,
-    _capture_table_reason,
-    _causal_block_mask_window,
     _ceil_div,
     _create_dense_metadata,
     _empty_full_blocks,
     _expr,
     _FLYDSL_DTYPES,
-    _get_block_mask_metadata,
-    _get_flydsl_common_config,
-    _get_mask_program_config,
     _get_score_mod_config,
     _get_supported_bhsd_stride,
     _head_dim_reason,
     _is_gfx950_device,
-    _is_runtime,
-    _maybe_split_block_mask,
+    _mask_program,
     _mod_inputs,
     _pad_head_dim,
+    _prepare_block_mask,
     _prepare_captures,
     _require_bhsd_stride,
+    _score_mod_capture_specs,
     _size_expr,
     _sparse_block_size_reason,
+    _specs,
     _static_scale,
     _sym,
     _syms,
     _target_limits,
-    _template_int,
-    _template_strides,
     _unpad_head_dim,
     contiguous_block_mask_metadata,
     is_noop_block_mask,
     kernel_head_dims,
+    mask_capture_tensors,
 )
 
 
@@ -95,13 +79,6 @@ flex_flydsl_split_backward_template = FlyDSLFlexTemplate(
 aten = torch.ops.aten
 
 _METADATA_BLOCK_SIZE = 128
-_SPLIT_BACKWARD_MAX_HEAD_DIM = 512
-# Up to head dim 192, the fused backward is faster for decode-length queries
-# and for one 128-row Q block with at most this many (batch, head) rows, or
-# with one 128-row KV block and head dims the fused kernels take unpadded.
-_FUSED_SHORT_QUERY_MAX_HEAD_DIM = 192
-_FUSED_DECODE_QUERY_LEN = 16
-_FUSED_SHORT_QUERY_HEADS = 512
 # Buffer descriptors start at each (batch, head) slab and bound it in bytes.
 _MAX_SLAB_BYTES = 1 << 32
 # Inductor's sum over a short leading dim reads the partials uncoalesced; an
@@ -111,72 +88,21 @@ _MAX_UNROLLED_BATCH_SUM = 32
 perf_hint_log = torch._logging.getArtifactLogger(__name__, "perf_hints")
 
 
+class _FusedBackward(NamedTuple):
+    """A fused backward config with the options and mask program it was
+    planned for."""
+
+    config: Any
+    options: Any
+    mask: Any
+    has_score_mod: bool
+
+
 def _record_backward_fallback(reason: str) -> None:
     counters["inductor"]["flydsl_flex_bwd_fallback"] += 1
     perf_hint_log.info(
         "FlyDSL flex attention backward falling back to Triton: %s", reason
     )
-
-
-def _dq_workspace_reason(batch, heads, seq_q, qk_dim, dq_accum_fp32) -> str:
-    element_bytes = 4 if dq_accum_fp32 else 2
-    workspace_bytes = batch * heads * _padded_query_length(seq_q) * qk_dim
-    if workspace_bytes * element_bytes > MAX_DQ_WORKSPACE_BYTES:
-        return "FlyDSL flex bwd requires a dQ workspace of at most 16 GiB"
-    return ""
-
-
-def _padded_query_length(seq_len):
-    # Delta and the dQ workspace cover whole BlockMask rows.
-    return _ceil_div(seq_len, _METADATA_BLOCK_SIZE) * _METADATA_BLOCK_SIZE
-
-
-def _hint(value):
-    if isinstance(value, int):
-        return value
-    return V.graph.sizevars.optimization_hint(value.node.expr)
-
-
-def _dq_partitions(
-    *,
-    batch,
-    heads,
-    kv_heads,
-    seq_q,
-    seq_kv,
-    dims,
-    block_list,
-    element_bytes,
-    captures,
-    target,
-    slot_limit=None,
-):
-    """The dQ slot count, chosen at the size hints. With runtime sizes it is
-    kept for every size whose workspace still fits; raises ValueError if the
-    workspace does not fit."""
-    qk_dim, v_dim = dims
-    partitions = choose_dq_partitions(
-        _hint(batch) * heads,
-        _padded_query_length(_hint(seq_q)),
-        backward_key_rows(block_list, qk_dim, v_dim, captures),
-        element_bytes,
-        qk_head_dim=qk_dim,
-        key_sequence_length=_hint(seq_kv),
-        compute_batch_heads=_hint(batch) * kv_heads,
-        block_list=block_list,
-        target=target,
-        slot_limit=slot_limit,
-    )
-    slot_bytes = _padded_query_length(seq_q) * qk_dim * element_bytes * partitions
-    head_group = dq_workspace_head_group(
-        batch * heads if isinstance(batch, int) else heads
-    )
-    if (
-        batch * heads * slot_bytes > MAX_DQ_WORKSPACE_BYTES
-        or head_group * slot_bytes > MAX_BUFFER_VIEW_BYTES
-    ):
-        raise ValueError("FlyDSL backward dQ workspace exceeds its buffer limits")
-    return partitions
 
 
 def _early_fallback_reason(
@@ -269,9 +195,11 @@ def _early_fallback_reason(
     if min(sparse_block_sizes) <= 0:
         return f"FlyDSL flex bwd {_sparse_block_size_reason(*sparse_block_sizes)}"
     if check_dq_workspace:
-        reason = _dq_workspace_reason(batch, heads, seq_q, dims[0], dq_accum_fp32)
+        reason = flydsl_kernels.interface.dq_workspace_reason(
+            batch, heads, seq_q, dims[0], dq_accum_fp32
+        )
         if reason:
-            return reason
+            return f"FlyDSL flex bwd {reason}"
     if mask_batch not in (None, 1, batch):
         return "FlyDSL flex bwd BlockMask batch dimension must be 1 or B"
     if mask_heads not in (None, 1, key_heads, heads):
@@ -304,212 +232,139 @@ def _get_flydsl_flex_attention_backward_config(
     block_states: _BlockStates | None = None,
     single_pass: bool = False,
     dq_slot_limit: int | None = None,
-) -> tuple[dict[str, Any] | None, str]:
-    """With ``single_pass``, take the backward of ``backward_single_pass`` dims.
+    gradient_sources: Sequence[TensorBox] | None = None,
+) -> tuple[_FusedBackward | None, str]:
+    """The fused backward (see ``flydsl.kernels.flex_attention.interface``),
+    planned on the symbolic shapes; the kernels plan it again at runtime.
+    dQ, dK and dV follow ``gradient_sources``' layouts, by default Q, K and V's
+    (see ``_gradient_layouts``). With
+    ``single_pass``, take the backward of ``backward_single_pass`` dims.
     ``dq_slot_limit`` caps the private dQ slots (see ``choose_dq_partitions``)."""
     score_mod_other_buffers = score_mod_other_buffers or ()
     mask_mod_other_buffers = mask_mod_other_buffers or ()
 
-    mask_config, reason = _get_mask_program_config(
+    def refuse(reason):
+        return None, f"FlyDSL flex bwd {reason}"
+
+    mask, reason = _mask_program(
         mask_graph, mask_mod_other_buffers, block_states, query, key
     )
-    if mask_config is None:
+    if reason:
         return None, reason
-
-    common_config, reason = _get_flydsl_common_config(
-        query=query,
-        key=key,
-        value=value,
-        subgraph=fw_subgraph,
-        score_mod_other_buffers=score_mod_other_buffers,
-        mask_mod_other_buffers=mask_mod_other_buffers,
-        extra_strides=(("OUT_STRIDE", out), ("DO_STRIDE", grad_out)),
-        allow_mask_mod_buffers=bool(mask_config["MASK_BUFFER_COUNT"]),
-        allow_score_mod=joint_outputs is not None,
-    )
-    if common_config is None:
-        return None, f"FlyDSL flex bwd {reason}"
-    score_mod_config, _, reason = _get_score_mod_config(
-        fw_subgraph, score_mod_other_buffers, query, mask_config["MASK_BUFFER_COUNT"]
+    mask_buffer_count = 0 if mask is None else mask.buffer_count
+    device = query.get_device()
+    if device is None or device.type != "cuda" or not _is_gfx950_device(device):
+        return refuse("requires ROCm gfx950 and the FlyDSL runtime")
+    if joint_outputs is None:
+        if not is_trivial_score_graph(fw_subgraph.graph_module):
+            return refuse("supports identity score_mod only")
+        if score_mod_other_buffers:
+            return refuse("does not support captured score_mod buffers")
+    if mask_capture_tensors(mask_mod_other_buffers) and not mask_buffer_count:
+        return refuse("does not support captured mask_mod buffers")
+    score_mod_config, score_mod_tensors, reason = _get_score_mod_config(
+        fw_subgraph, score_mod_other_buffers, query, mask_buffer_count
     )
     if score_mod_config is None:
-        return None, f"FlyDSL flex bwd unsupported score_mod: {reason}"
-    if score_mod_config["HAS_SCORE_MOD"]:
-        if joint_outputs is None:
-            return None, "FlyDSL flex bwd score_mod requires its joint graph"
-        if joint_outputs.captured_grads_compute or joint_outputs.mutated_grads:
-            return (
-                None,
-                "FlyDSL flex bwd does not support gradients for captured tensors",
-            )
-
-    if scale is None:
-        return None, "FlyDSL flex bwd requires static shapes and scale"
-
-    try:
-        (b, h, sq, dqk), (bk, hk, sk, dk), (bv, hv, sv, dv) = (
-            _bhsd_sizes(node) for node in (query, key, value)
-        )
-        out_shape, grad_out_shape, grad_logsumexp_shape = (
-            None if node is None else list(_syms(node.get_size()))
-            for node in (out, grad_out, grad_logsumexp)
-        )
-        block_m = V.graph.sizevars.guard_int(sparse_q_block_size)
-        block_n = V.graph.sizevars.guard_int(sparse_kv_block_size)
-        scale_value, reason = _static_scale(scale, query, key)
-    except (AttributeError, TypeError, ValueError):
-        return None, "FlyDSL flex bwd requires backed shapes and a static scale"
-    if scale_value is None:
-        return None, f"FlyDSL flex bwd {reason}"
-
-    if bv != bk or bk not in (1, b):
-        return None, "FlyDSL flex bwd requires a K/V batch of 1 or the Q batch"
-    _broadcast_kv_batch(common_config, b, bk)
-    if dk != dqk:
-        return None, "FlyDSL flex bwd requires matching Q/K head dims"
-    if (hv, sv) != (hk, sk):
-        return None, "FlyDSL flex bwd requires K and V to share heads and length"
-    if hk <= 0 or h % hk:
-        return None, "FlyDSL flex bwd requires Q heads divisible by KV heads"
-    reason = _head_dim_reason(dqk, dv)
-    if reason:
-        return None, f"FlyDSL flex bwd {reason}"
-    expected_out_shape = [b, h, sq, dv]
-    if out_shape is not None and out_shape != expected_out_shape:
-        return None, "FlyDSL flex bwd requires OUT shape [B, Hq, Sq, Dv]"
-    if grad_out_shape is not None and grad_out_shape != expected_out_shape:
-        return None, "FlyDSL flex bwd requires grad_out shape [B, Hq, Sq, Dv]"
-    if out is not None and out.get_dtype() != query.get_dtype():
-        return None, "FlyDSL flex bwd requires OUT in the query dtype"
-    if grad_out is not None and grad_out.get_dtype() != query.get_dtype():
-        return None, "FlyDSL flex bwd requires grad_out in the query dtype"
-    reason = _sparse_block_size_reason(block_m, block_n)
-    if reason:
-        return None, f"FlyDSL flex bwd {reason}"
-    if sq <= 0 or sk <= 0:
-        return None, "FlyDSL flex bwd requires positive Q and KV sequence lengths"
-    if grad_logsumexp_shape is not None and grad_logsumexp_shape != [b, h, sq]:
-        return None, "FlyDSL flex bwd requires grad_logsumexp shape [B, Hq, Sq]"
-    reason = _dq_workspace_reason(b, h, sq, dqk, dq_accum_fp32)
-    if reason:
-        return None, reason
-    padded_sq = _padded_query_length(sq)
-    workspace_element_bytes = 4 if dq_accum_fp32 else 2
-    traversal = classify_mask_traversal(
-        mask_config["MASK_PROGRAM"],
-        mask_config["MASK_BUFFER_SHAPES"],
-        block_mask_is_dense=block_mask_is_dense,
-    )
-    target = _target_limits(query)
-    try:
-        block_list = traversal == MASK_TRAVERSAL_BLOCK_LIST
-        _dq_partitions(
-            batch=b,
-            heads=h,
-            kv_heads=hk,
-            seq_q=sq,
-            seq_kv=sk,
-            dims=(dqk, dv),
-            block_list=block_list,
-            element_bytes=workspace_element_bytes,
-            captures=mask_config["MASK_BUFFER_COUNT"]
-            + score_mod_config.get("SCORE_MOD_BUFFER_COUNT", 0),
-            target=target,
-            slot_limit=dq_slot_limit,
-        )
-    except ValueError:
-        return (
-            None,
-            "FlyDSL flex bwd requires each dQ workspace view to fit a 32-bit "
-            "buffer range",
-        )
-    if (
-        traversal == MASK_TRAVERSAL_BLOCK_LIST
-        and padded_sq // 128 > MAX_REVERSE_LIST_QUERY_BLOCKS
+        return refuse(f"unsupported score_mod: {reason}")
+    has_score_mod = score_mod_config["HAS_SCORE_MOD"]
+    if has_score_mod and (
+        joint_outputs.captured_grads_compute or joint_outputs.mutated_grads
     ):
-        return (
-            None,
-            "FlyDSL flex bwd BlockMask traversal supports at most "
-            f"{MAX_REVERSE_LIST_QUERY_BLOCKS} query blocks",
+        return refuse("does not support gradients for captured tensors")
+    if scale is None:
+        return refuse("requires static shapes and scale")
+    try:
+        block_sizes = tuple(
+            V.graph.sizevars.guard_int(size)
+            for size in (sparse_q_block_size, sparse_kv_block_size)
         )
-
+        scale_value, reason = _static_scale(scale, query, key)
+        if scale_value is None:
+            return refuse(reason)
+        seq_q, seq_kv = _sym(query.get_size()[2]), _sym(key.get_size()[2])
+        grads = _gradient_layouts(query, key, value, gradient_sources)
+        specs = [
+            _bhsd_spec(node, length)
+            for node, length in zip(
+                (query, key, value, out, grad_out),
+                (seq_q, seq_kv, seq_kv, seq_q, seq_q),
+            )
+        ]
+        specs += [
+            _bhsd_spec(query, length, size, stride)
+            for (size, stride), length in zip(grads, (seq_q, seq_kv, seq_kv))
+        ]
+        grad_logsumexp_shape = (
+            None if grad_logsumexp is None else list(_syms(grad_logsumexp.get_size()))
+        )
+    except (AttributeError, TypeError, ValueError):
+        return refuse("requires backed shapes and a static scale")
+    reason = _sparse_block_size_reason(*block_sizes)
+    if reason:
+        return refuse(reason)
+    if grad_logsumexp_shape is not None and grad_logsumexp_shape != list(
+        specs[0].shape[:3]
+    ):
+        return refuse("requires grad_logsumexp shape [B, Hq, Sq]")
     if (
         kv_num_blocks is None
         or kv_indices is None
         or full_kv_num_blocks is None
         or full_kv_indices is None
     ):
-        return (
-            None,
-            "FlyDSL flex bwd requires complete forward BlockMask metadata",
-        )
-    metadata, reason = _get_block_mask_metadata(
-        query,
-        kv_num_blocks,
-        kv_indices,
-        full_kv_num_blocks,
-        full_kv_indices,
-        prefix="FlyDSL flex bwd ",
-        static_reason="requires static BlockMask shapes",
+        return refuse("requires complete forward BlockMask metadata")
+    lists = (kv_num_blocks, kv_indices, full_kv_num_blocks, full_kv_indices)
+    if any(node.get_device() != device for node in lists):
+        return refuse("requires BlockMask metadata on the query device")
+    try:
+        list_specs = _specs(lists)
+        score_mod_specs = _score_mod_capture_specs(score_mod_tensors)
+    except (AttributeError, NotImplementedError, TypeError, ValueError):
+        return refuse("requires static BlockMask shapes")
+    options = flydsl_kernels.interface.BackwardOptions(
+        scale=scale_value,
+        dq_accum_fp32=bool(dq_accum_fp32),
+        has_grad_logsumexp=grad_logsumexp is not None,
+        block_mask_is_dense=bool(block_mask_is_dense),
+        single_pass=bool(single_pass),
+        dq_slot_limit=dq_slot_limit,
+        target_limits=tuple(_target_limits(query)),
     )
-    if metadata is None:
-        return None, reason
-    count_shape = metadata.count_shape
-    index_shape = metadata.index_shape
-    full_count_shape = metadata.full_count_shape
-    full_index_shape = metadata.full_index_shape
-    if len(count_shape) != 3 or count_shape[2] != padded_sq // 128:
-        return None, "FlyDSL flex bwd requires one BlockMask row per 128 Q rows"
-    mask_batch, mask_heads, _ = count_shape
-    if mask_batch not in (1, b):
-        return None, "FlyDSL flex bwd BlockMask batch dimension must be 1 or B"
-    if mask_heads not in (1, hk, h):
-        return (
-            None,
-            "FlyDSL flex bwd BlockMask head dimension must be 1, KV heads or Q heads",
+    try:
+        config, reason = flydsl_kernels.interface.backward_config(
+            *specs,
+            list_specs,
+            options=options,
+            mask=mask,
+            has_score_mod=has_score_mod,
+            score_mod_buffers=score_mod_specs,
         )
-    if (
-        len(index_shape) != 4
-        or index_shape[:3] != count_shape
-        or full_count_shape != count_shape
-        or len(full_index_shape) != 4
-        or full_index_shape[:3] != count_shape
-        or index_shape[-1] <= 0
-        or full_index_shape[-1] <= 0
+    except (
+        TypeError,
+        ValueError,
+        torch.fx.experimental.symbolic_shapes.GuardOnDataDependentSymNode,
     ):
-        return None, "FlyDSL flex bwd received incompatible BlockMask metadata"
-    sizes = {
-        "BATCH_SIZE": _template_int(b),
-        "SEQ_LEN_Q": _template_int(sq),
-        "SEQ_LEN_KV": _template_int(sk),
-        "BLOCK_MASK_BATCH": _template_int(mask_batch),
-        "MAX_PARTIAL_BLOCKS": _template_int(index_shape[-1]),
-        "MAX_FULL_BLOCKS": _template_int(full_index_shape[-1]),
-    }
-    reason = _capture_table_reason(mask_config, score_mod_config["CAPTURE_TABLE"])
-    if reason:
-        return None, f"FlyDSL flex bwd {reason}"
-    single_pass = single_pass and backward_single_pass(dqk, dv, target)
-    # Strides stay ints or SymInts until the gradient strides are known.
-    return (
-        {
-            **sizes,
-            "NUM_HEADS": h,
-            "NUM_KV_HEADS": hk,
-            "QK_HEAD_DIM": dqk,
-            "V_HEAD_DIM": dv,
-            "BLOCK_MASK_HEADS": mask_heads,
-            "BLOCK_MASK_IS_DENSE": block_mask_is_dense,
-            "HAS_DLSE": grad_logsumexp is not None,
-            **({"SINGLE_PASS": True} if single_pass else {}),
-            **mask_config,
-            **score_mod_config,
-            **common_config,
-            "SM_SCALE": scale_value,
-            "TARGET_LIMITS": tuple(target),
-        },
-        "",
+        return refuse("requires backed shapes and a static scale")
+    if config is None:
+        return refuse(reason)
+    return _FusedBackward(config, options, mask, has_score_mod), ""
+
+
+def _gradient_layouts(query, key, value, sources=None):
+    """(size, stride) of dQ, dK and dV for the kernels' Q, K and V: dense in
+    the order of ``sources``, with dK and dV over the query batch."""
+    batch, heads, seq_q, qk_dim = query.get_size()
+    _, kv_heads, seq_kv, v_dim = value.get_size()
+    sizes = (
+        [batch, heads, seq_q, qk_dim],
+        [batch, kv_heads, seq_kv, qk_dim],
+        [batch, kv_heads, seq_kv, v_dim],
     )
+    return [
+        (size, infer_dense_strides(size, source.get_stride()))
+        for size, source in zip(sizes, sources or (query, key, value), strict=True)
+    ]
 
 
 def _empty_gradient(source, size, *, dtype, device):
@@ -537,91 +392,45 @@ def _get_flydsl_split_backward_config(
     block_mask_is_dense,
     trust_block_mask=False,
     scale,
-) -> tuple[dict[str, Any] | None, str]:
-    """Gate the split dQ and dK/dV kernels: no score_mod, and no BlockMask or
-    ``create_block_mask``'s top-left causal one."""
+) -> tuple[Any, str]:
+    """The split dQ and dK/dV kernels' config (see
+    ``flydsl.kernels.flex_attention.interface.split_backward_config``)."""
     if not _is_gfx950_device(query.get_device()):
         return None, "requires gfx950"
     if not is_trivial_score_graph(fw_subgraph.graph_module):
         return None, "takes no score_mod"
-    dtype = query.get_dtype()
-    if dtype not in _FLYDSL_DTYPES or any(
-        node.get_dtype() != dtype for node in (key, value, out, grad_out)
-    ):
-        return None, "requires BF16 or FP16 Q/K/V/OUT/grad_out of one dtype"
     try:
-        (b, h, sq, qk_dim), (bk, hk, sk, k_dim), (bv, hv, sv, v_dim) = (
-            _bhsd_sizes(node) for node in (query, key, value)
-        )
-        sparse_q_block_size, sparse_kv_block_size = (
+        seq_q, seq_kv = _sym(query.get_size()[2]), _sym(key.get_size()[2])
+        specs = [
+            _bhsd_spec(node, length)
+            for node, length in zip(
+                (query, key, value, out, grad_out),
+                (seq_q, seq_kv, seq_kv, seq_q, seq_q),
+            )
+        ]
+        block_sizes = tuple(
             V.graph.sizevars.guard_int(size)
             for size in (sparse_q_block_size, sparse_kv_block_size)
         )
         scale_value, reason = _static_scale(scale, query, key)
         if scale_value is None:
             return None, reason
-    except (AttributeError, TypeError, ValueError):
+        lists = None if block_mask_is_dense else _specs(block_mask)
+    except (AttributeError, NotImplementedError, TypeError, ValueError):
         return None, "requires backed shapes"
-    if (bk, hk, sk) != (bv, hv, sv) or bk != b:
-        return None, "requires K/V with the Q batch and matching heads and lengths"
-    if k_dim != qk_dim or hk <= 0 or h % hk:
-        return None, "requires matching Q/K head dims and Q heads divisible by KV heads"
-    if max(qk_dim, v_dim) > _SPLIT_BACKWARD_MAX_HEAD_DIM:
-        return None, f"supports head dims up to {_SPLIT_BACKWARD_MAX_HEAD_DIM}"
-    sizevars = V.graph.sizevars
-    if max(qk_dim, v_dim) <= _FUSED_SHORT_QUERY_MAX_HEAD_DIM and (
-        sizevars.statically_known_leq(sq, _FUSED_DECODE_QUERY_LEN)
-        or (
-            sizevars.statically_known_leq(sq, 128)
-            and (
-                sizevars.statically_known_leq(b * h, _FUSED_SHORT_QUERY_HEADS)
-                or (
-                    sizevars.statically_known_leq(sk, 128)
-                    and kernel_head_dims(qk_dim, v_dim) == (qk_dim, v_dim)
-                )
-            )
-        )
-    ):
-        return None, "leaves short queries to the fused backward"
-    causal = not block_mask_is_dense
-    window = None
-    if causal and not trust_block_mask:
-        return (
-            None,
-            "requires explicit FLYDSL_SPLIT_BACKWARD=True for trusted causal block lists",
-        )
-    if causal:
-        if (
-            not mask_mod_other_buffers
-            and sparse_q_block_size == sparse_kv_block_size == 128
-        ):
-            causal, window = _causal_block_mask_window(
-                query, key, mask_graph, block_mask
-            )
-        else:
-            causal = False
-        if not causal:
-            return None, (
-                "takes a BlockMask only as create_block_mask's top-left causal "
-                "or causal sliding-window one"
-            )
-    from ..vendored_templates.flydsl.kernels.flex_attn_split_bwd_common import (
-        tile_width_for,
+    mask = None
+    # Only a mask_mod without captures over 128x128 blocks can be causal.
+    if lists is not None and not mask_mod_other_buffers and block_sizes == (128, 128):
+        mask, _ = _mask_program(mask_graph, (), None, query, key)
+    return flydsl_kernels.interface.split_backward_config(
+        *specs,
+        lists,
+        scale=scale_value,
+        mask=mask,
+        block_mask_is_dense=block_mask_is_dense,
+        trust_block_mask=trust_block_mask,
+        target_limits=tuple(_target_limits(query)),
     )
-
-    # Both head dims are zero-padded to one tile width: the kernels' masked
-    # D-tail paths are much slower than reading the zero columns.
-    return {
-        "NUM_HEADS": h,
-        "NUM_KV_HEADS": hk,
-        "HEAD_DIM": tile_width_for(max(qk_dim, v_dim)),
-        "LDS_BYTES": _target_limits(query).lds_bytes,
-        "DTYPE_STR": "bf16" if dtype == torch.bfloat16 else "f16",
-        "CAUSAL": causal,
-        # The split kernels' window keeps keys from ``q - WINDOW_LEFT`` up to ``q``.
-        "WINDOW_LEFT": None if window is None else window - 1,
-        "SM_SCALE": scale_value,
-    }, ""
 
 
 def _require_aligned_rows(node):
@@ -675,7 +484,7 @@ def _create_flydsl_split_backward(
     query, key, value, out, logsumexp, grad_out, grad_logsumexp, config
 ):
     sources = (query, key, value)
-    width = config["HEAD_DIM"]
+    width = config.head_dim
     batch_size, num_heads, seq_len_q, _ = query.get_size()
     _, num_kv_heads, seq_len_kv, _ = value.get_size()
     device, dtype = query.get_device(), query.get_dtype()
@@ -710,7 +519,9 @@ def _create_flydsl_split_backward(
         input_nodes=input_nodes,
         layout=layout,
         mutated_inputs=[grad_key, grad_value],
-        **config,
+        BUILD_ARGS=config.build_args,
+        WINDOW_LEFT=config.window_left,
+        SM_SCALE=config.scale,
     )
     if not choices:
         raise RuntimeError(
@@ -759,8 +570,9 @@ def create_flydsl_flex_attention_backward_kernel(
 ) -> tuple[TensorBox | ShapeAsConstantBuffer, TensorBox, TensorBox, tuple] | None:
     """Create a FlyDSL backward kernel, or return None for Triton fallback.
     ``split_backward`` takes the split dQ and dK/dV kernels where they apply."""
-    if not runtime_available():
-        _record_backward_fallback("FlyDSL runtime is unavailable")
+    unavailable = flydsl_kernels.unavailable_reason()
+    if unavailable:
+        _record_backward_fallback(f"FlyDSL runtime is unavailable: {unavailable}")
         return None
     if fw_subgraph is None or mask_graph is None:
         raise AssertionError("FlyDSL backward requires the original mod graphs")
@@ -897,15 +709,13 @@ def create_flydsl_flex_attention_backward_kernel(
         sparse_q_block_size,
         sparse_kv_block_size,
         block_states,
-    ) = _maybe_split_block_mask(
+    ) = _prepare_block_mask(
         query,
         key,
-        kv_num_blocks,
-        kv_indices,
-        full_kv_num_blocks,
-        full_kv_indices,
+        (kv_num_blocks, kv_indices, full_kv_num_blocks, full_kv_indices),
         sparse_q_block_size,
         sparse_kv_block_size,
+        merge_decode_heads=False,
     )
     capture_count = len(score_mod_other_buffers or ())
     score_mod_other_buffers, mask_mod_other_buffers, block_states = _prepare_captures(
@@ -919,7 +729,7 @@ def create_flydsl_flex_attention_backward_kernel(
         freeze=False,
     )
 
-    config, reason = _get_flydsl_flex_attention_backward_config(
+    choice, reason = _get_flydsl_flex_attention_backward_config(
         fw_subgraph,
         mask_graph,
         query,
@@ -943,10 +753,27 @@ def create_flydsl_flex_attention_backward_kernel(
         block_states=block_states,
         single_pass=single_pass,
         dq_slot_limit=dq_slot_limit,
+        gradient_sources=gradient_sources,
     )
-    if config is None:
+    if choice is None:
         _record_backward_fallback(reason)
         return None
+    batch_size, num_heads, seq_len_q, head_dim = query.get_size()
+    device = query.get_device()
+    dtype = query.get_dtype()
+    if device is None:
+        raise AssertionError("Device must not be None")
+    # With one K/V batch, dK/dV hold one partial per query batch until summed.
+    grad_query, grad_key, grad_value = (
+        empty_strided(size=size, stride=stride, dtype=dtype, device=device)
+        for size, stride in _gradient_layouts(query, key, value, gradient_sources)
+    )
+    config = choice.config
+    if (
+        unfilled_metadata
+        and config.mask_traversal != flydsl_kernels.bwd_utils.MASK_TRAVERSAL_UNMASKED
+    ):
+        raise AssertionError("FlyDSL backward would read unfilled block lists")
     freeze_irnodes(
         (
             query,
@@ -962,171 +789,6 @@ def create_flydsl_flex_attention_backward_kernel(
             *mask_mod_other_buffers,
         )
     )
-    if (
-        kv_num_blocks is None
-        or kv_indices is None
-        or full_kv_num_blocks is None
-        or full_kv_indices is None
-    ):
-        raise AssertionError("FlyDSL backward requires complete KV metadata")
-
-    batch_size, num_heads, seq_len_q, head_dim = query.get_size()
-    _, num_heads_kv, seq_len_kv, v_head_dim = value.get_size()
-    device = query.get_device()
-    dtype = query.get_dtype()
-    if device is None:
-        raise AssertionError("Device must not be None")
-
-    # With one K/V batch, dK/dV hold one partial per query batch until summed.
-    grad_query, grad_key, grad_value = (
-        _empty_gradient(source, size, dtype=dtype, device=device)
-        for source, size in zip(
-            gradient_sources,
-            (
-                [batch_size, num_heads, seq_len_q, head_dim],
-                [batch_size, num_heads_kv, seq_len_kv, head_dim],
-                [batch_size, num_heads_kv, seq_len_kv, v_head_dim],
-            ),
-            strict=True,
-        )
-    )
-
-    b, h, sq, _ = _bhsd_sizes(query)
-    sk = _sym(seq_len_kv)
-    batch_expr, seq_q_expr, seq_kv_expr = map(
-        _size_expr, (batch_size, seq_len_q, seq_len_kv)
-    )
-    s = _padded_query_length(seq_q_expr)
-    q_chunks = _ceil_div(seq_q_expr, _METADATA_BLOCK_SIZE)
-    kv_chunks = _ceil_div(seq_kv_expr, _METADATA_BLOCK_SIZE)
-    bh = batch_expr * h
-
-    def make_scratch(numel: int, scratch_dtype: torch.dtype) -> TensorBox:
-        return empty_strided(
-            size=[numel],
-            stride=[1],
-            dtype=scratch_dtype,
-            device=device,
-        )
-
-    if grad_logsumexp is None:
-        delta = make_scratch(bh * s, torch.float32)
-    else:
-        # The delta kernel overwrites its LSE-gradient input in the padded
-        # delta layout, so pass a copy with zeros for rows past Sq.
-        delta = constant_pad_nd(
-            to_dtype(grad_logsumexp, torch.float32, copy=True), [0, s - seq_q_expr]
-        )
-        delta = view(delta, [bh * s])
-        (delta,) = maybe_realize([ExternKernel.require_contiguous(delta)])
-    traversal = classify_mask_traversal(
-        config["MASK_PROGRAM"],
-        config["MASK_BUFFER_SHAPES"],
-        block_mask_is_dense=config["BLOCK_MASK_IS_DENSE"],
-    )
-    if unfilled_metadata and traversal != MASK_TRAVERSAL_UNMASKED:
-        raise AssertionError("FlyDSL backward would read unfilled block lists")
-    config["DQ_ACCUM_FP32"] = dq_accum_fp32
-    workspace_dtype = torch.float32 if dq_accum_fp32 else dtype
-    workspace_element_bytes = 4 if dq_accum_fp32 else 2
-    block_list = traversal == MASK_TRAVERSAL_BLOCK_LIST
-    dims = (config["QK_HEAD_DIM"], config["V_HEAD_DIM"])
-    captures = config["MASK_BUFFER_COUNT"] + config.get("SCORE_MOD_BUFFER_COUNT", 0)
-    dq_partitions = _dq_partitions(
-        batch=b,
-        heads=h,
-        kv_heads=config["NUM_KV_HEADS"],
-        seq_q=sq,
-        seq_kv=sk,
-        dims=dims,
-        block_list=block_list,
-        element_bytes=workspace_element_bytes,
-        captures=captures,
-        target=config["TARGET_LIMITS"],
-        slot_limit=dq_slot_limit,
-    )
-    grad_query_workspace = make_scratch(
-        bh * dq_partitions * s * config["QK_HEAD_DIM"], workspace_dtype
-    )
-    if traversal != MASK_TRAVERSAL_BLOCK_LIST:
-        kv_chunks = q_chunks = 1
-    (
-        partial_kv_counts,
-        partial_kv_indices,
-        full_kv_counts,
-        full_kv_indices_scratch,
-    ) = (
-        make_scratch(numel, torch.int32)
-        for numel in (
-            bh * kv_chunks,
-            bh * kv_chunks * q_chunks,
-            bh * kv_chunks,
-            bh * kv_chunks * q_chunks,
-        )
-    )
-
-    output_layout = FixedLayout(
-        device=device,
-        dtype=dtype,
-        size=[batch_size, num_heads, seq_len_q, head_dim],
-        stride=[sympy.sympify(s) for s in grad_query.get_stride()],
-    )
-
-    sparse_q_block_size = V.graph.sizevars.guard_int(sparse_q_block_size)
-    sparse_kv_block_size = V.graph.sizevars.guard_int(sparse_kv_block_size)
-    config.update(
-        {
-            f"D{name}_STRIDE": _syms(grad.get_stride())
-            for name, grad in zip(
-                ("Q", "K", "V"), (grad_query, grad_key, grad_value), strict=True
-            )
-        }
-    )
-    stride_lengths = {
-        "Q_STRIDE": sq,
-        "K_STRIDE": sk,
-        "V_STRIDE": sk,
-        "OUT_STRIDE": sq,
-        "DO_STRIDE": sq,
-        "DQ_STRIDE": sq,
-        "DK_STRIDE": sk,
-        "DV_STRIDE": sk,
-    }
-    plan = backward_plan(
-        batch_size=b,
-        num_heads=h,
-        num_kv_heads=config["NUM_KV_HEADS"],
-        sequence_length=sq,
-        kv_sequence_length=sk,
-        qk_head_dim=dims[0],
-        value_head_dim=dims[1],
-        mask_traversal=traversal,
-        workspace_element_bytes=workspace_element_bytes,
-        strides=tuple(config[name] for name in stride_lengths),
-        dq_partitions=dq_partitions,
-        captures=captures,
-        target=config["TARGET_LIMITS"],
-    )
-    for name, length in stride_lengths.items():
-        config[name] = _template_strides(config[name], length)
-    runtime = _is_runtime(
-        [config[name] for name in ("BATCH_SIZE", "SEQ_LEN_Q", "SEQ_LEN_KV")]
-        + [config[name] for name in stride_lengths]
-        + [config["BLOCK_MASK_BATCH"], config["MAX_PARTIAL_BLOCKS"]]
-        + [config["MAX_FULL_BLOCKS"], config["MASK_BUFFER_SHAPES"]]
-        + [config["MASK_BUFFER_STRIDES"]]
-    ) or config.get("SCORE_MOD_RUNTIME_EXTENTS", False)
-    config["RUNTIME_SIZES"] = runtime
-    config["PLAN"] = plan
-
-    scratch_buffers = [
-        delta,
-        grad_query_workspace,
-        partial_kv_counts,
-        partial_kv_indices,
-        full_kv_counts,
-        full_kv_indices_scratch,
-    ]
     input_nodes: list[TensorBox] = [
         query,
         key,
@@ -1140,34 +802,45 @@ def create_flydsl_flex_attention_backward_kernel(
         kv_indices,
         full_kv_num_blocks,
         full_kv_indices,
-        *scratch_buffers,
     ]
-
+    mutated_inputs = [grad_key, grad_value]
+    if grad_logsumexp is not None:
+        # The kernels overwrite delta, which starts as the LSE gradient in the
+        # padded delta layout, so pass a copy with zeros for rows past Sq.
+        seq_q_expr = _size_expr(seq_len_q)
+        padded = _ceil_div(seq_q_expr, _METADATA_BLOCK_SIZE) * _METADATA_BLOCK_SIZE
+        delta = constant_pad_nd(
+            to_dtype(grad_logsumexp, torch.float32, copy=True),
+            [0, padded - seq_q_expr],
+        )
+        delta = view(delta, [_size_expr(batch_size) * num_heads * padded])
+        (delta,) = maybe_realize([ExternKernel.require_contiguous(delta)])
+        input_nodes.append(delta)
+        mutated_inputs.append(delta)
+    mask_buffer_count = 0 if choice.mask is None else choice.mask.buffer_count
     mod_inputs, mod_kwargs, reason = _mod_inputs(
-        config,
-        query,
-        key,
-        fw_subgraph,
-        None if joint_outputs is None else fw_subgraph_buffer,
-        score_mod_other_buffers,
-        mask_mod_other_buffers,
-        block_states,
-        None,
+        mask_buffer_count=mask_buffer_count,
+        has_score_mod=choice.has_score_mod,
+        capture_table=config.capture_table,
+        query=query,
+        key=key,
+        subgraph=fw_subgraph,
+        subgraph_buffer=None if joint_outputs is None else fw_subgraph_buffer,
+        score_mod_other_buffers=score_mod_other_buffers,
+        mask_mod_other_buffers=mask_mod_other_buffers,
+        block_states=block_states,
     )
     if mod_inputs is None:
         raise AssertionError(f"FlyDSL backward {reason}")
     input_nodes.extend(mod_inputs)
     if mod_kwargs:
         mod_kwargs["subgraphs"].append(joint_outputs.grad_input)
-    mutated_inputs = [grad_key, grad_value, *scratch_buffers]
-    if config["CAPTURE_TABLE"]:
-        capture_table = make_scratch(
-            config["MASK_BUFFER_COUNT"] + config.get("SCORE_MOD_BUFFER_COUNT", 0),
-            torch.int64,
-        )
-        input_nodes.append(capture_table)
-        mutated_inputs.append(capture_table)
-
+    output_layout = FixedLayout(
+        device=device,
+        dtype=dtype,
+        size=[batch_size, num_heads, seq_len_q, head_dim],
+        stride=[sympy.sympify(s) for s in grad_query.get_stride()],
+    )
     choices: list[Any] = []
     error = flex_flydsl_backward_template.maybe_append_choice(
         choices,
@@ -1175,9 +848,13 @@ def create_flydsl_flex_attention_backward_kernel(
         layout=output_layout,
         mutated_inputs=mutated_inputs,
         **mod_kwargs,
-        SPARSE_Q_BLOCK_SIZE=sparse_q_block_size,
-        SPARSE_KV_BLOCK_SIZE=sparse_kv_block_size,
-        **config,
+        OPTIONS=dataclasses.asdict(choice.options),
+        MASK=None if choice.mask is None else dataclasses.astuple(choice.mask),
+        RUNTIME=config.runtime,
+        HAS_SCORE_MOD=choice.has_score_mod,
+        HAS_DLSE=grad_logsumexp is not None,
+        MASK_BUFFER_COUNT=mask_buffer_count,
+        SCORE_MOD_BUFFER_COUNT=len(mod_inputs) - mask_buffer_count,
     )
     if not choices:
         raise RuntimeError(
@@ -1200,9 +877,10 @@ def create_flydsl_flex_attention_backward_kernel(
     )
     widths = (qk_dim, qk_dim, v_dim)
     template_output = _unpad_gradient(template_output, gradient_sources[0], widths[0])
-    if _sym(key.get_size()[0]) != b:
+    batch = _sym(batch_size)
+    if _sym(key.get_size()[0]) != batch:
         grad_key, grad_value = (
-            _sum_query_batches(_unpad_head_dim(grad, width), b)
+            _sum_query_batches(_unpad_head_dim(grad, width), batch)
             for grad, width in zip((grad_key, grad_value), widths[1:])
         )
     else:

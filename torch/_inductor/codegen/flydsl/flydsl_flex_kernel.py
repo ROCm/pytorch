@@ -8,7 +8,7 @@ import copy
 import dataclasses
 import functools
 import hashlib
-import os
+import importlib.util
 import re
 import weakref
 from typing import Any, TYPE_CHECKING
@@ -146,8 +146,13 @@ flydsl_pexpr = FlyDSLPrinter().doprint
 @functools.cache
 def _runtime_source_hash() -> str:
     # FlyDSL's JIT cache does not see the shim the generated mods call into.
-    path = os.path.join(os.path.dirname(__file__), "flydsl_mod_runtime.py")
-    with open(path, "rb") as f:
+    try:
+        spec = importlib.util.find_spec(RUNTIME_MODULE)
+    except ModuleNotFoundError:
+        spec = None
+    if spec is None or spec.origin is None:
+        return ""
+    with open(spec.origin, "rb") as f:
         return hashlib.sha256(f.read()).hexdigest()
 
 
