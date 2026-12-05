@@ -3722,7 +3722,8 @@ class TestConvolutionNNDevice(NNTestCase):
         self.assertEqual(grad_weight.shape, weight.shape)
 
     @skipCUDAIfRocmHipBlasltVersionLessThan((1, 2, 0))
-    # MIOpen returns an all-zero output for this 2^31-element input on gfx1250.
+    # On gfx1250 MIOpen's naive conv solver launches >65535 workgroups in grid Y
+    # for this shape and the kernel never writes the output.
     @skipIfRocmArch(MI450_ARCH)
     @onlyAccelerator
     @largeTensorTest("40GB")
