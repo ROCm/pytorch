@@ -12188,6 +12188,138 @@ class TestFlexGemmTritonFusedEpilogueDevice(TestCase):
         self.assertNotIn("extern_kernels.", code)
         self.assertIn("Could not fuse the epilogue", "\n".join(logs.output))
 
+    def assertGroupedEpilogue(self, code):
+        self.assertSingleFusedTemplate(code)
+        self.assertIn("epi_full_mask", code)
+
+    @parametrize("axis", ("n", "m"))
+    @parametrize("reduction", ("sum", "mean", "amax", "amin", "prod"))
+    def test_grouped_reduction_aux(self, axis, reduction):
+        m, n, k, group = 256, 192, 128, 32
+        a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(k, n, device="cuda", dtype=torch.bfloat16)
+
+        def epilogue_fn(acc):
+            x = acc.float()
+            if reduction == "prod":
+                x = x.sigmoid() + 0.5
+            if axis == "n":
+                reduced = getattr(x.view(m, -1, group), reduction)(-1)
+            else:
+                reduced = getattr(x.view(-1, group, n), reduction)(1)
+            return acc.relu(), reduced
+
+        code = self.compileAndCompare(
+            lambda a, b: flex_gemm(torch.mm, (a, b), epilogue_fn), a, b
+        )
+        self.assertGroupedEpilogue(code)
+
+    def test_grouped_reductions_feed_main_output(self):
+        m, n, k, group = 256, 256, 64, 64
+        a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(k, n, device="cuda", dtype=torch.bfloat16)
+
+        def epilogue_fn(acc):
+            x = acc.float().view(m, -1, group)
+            centered = x - x.mean(-1, keepdim=True)
+            rstd = torch.rsqrt((centered * centered).mean(-1, keepdim=True) + 1e-5)
+            return (centered * rstd).view(m, n).to(acc.dtype), rstd.squeeze(-1)
+
+        code = self.compileAndCompare(
+            lambda a, b: flex_gemm(torch.mm, (a, b), epilogue_fn), a, b
+        )
+        self.assertGroupedEpilogue(code)
+
+    def test_grouped_reduction_captures_and_grouped_aux(self):
+        m, n, k, group = 200, 192, 128, 16
+        bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
+        a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(k, n, device="cuda", dtype=torch.bfloat16)
+        group_scale = torch.randn(m, n // group, device="cuda")
+
+        def fn(bias, a, b, group_scale):
+            def epilogue_fn(acc):
+                x = acc.float().view(m, -1, group) * group_scale[..., None]
+                return x.view(m, n).relu(), x.amax(-1) + group_scale, x * 2
+
+            return flex_gemm(torch.addmm, (bias, a, b), epilogue_fn)
+
+        code = self.compileAndCompare(fn, bias, a, b, group_scale)
+        self.assertGroupedEpilogue(code)
+
+    def test_grouped_reduction_mx_quantize(self):
+        m, n, k, group = 256, 256, 32, 32
+        # Small integers keep the GEMM exact, so the quantized bits must match.
+        a = torch.randint(-2, 3, (m, k), device="cuda").to(torch.bfloat16)
+        b = torch.randint(-2, 3, (k, n), device="cuda").to(torch.bfloat16)
+
+        def epilogue_fn(acc):
+            x = acc.float().view(m, -1, group)
+            bits = (x.abs().amax(-1, keepdim=True) / 448.0).view(torch.int32)
+            exponent = (bits >> 23) & 0xFF
+            encoded = exponent + ((bits & 0x7FFFFF) != 0).to(torch.int32)
+            encoded = torch.clamp(encoded, min=1, max=254)
+            scale = (encoded << 23).view(torch.float32)
+            data = (x / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+            return (
+                data.view(m, n),
+                encoded.to(torch.uint8).view(torch.float8_e8m0fnu).view(m, -1),
+            )
+
+        def fn(a, b):
+            return flex_gemm(torch.mm, (a, b), epilogue_fn)
+
+        torch._dynamo.reset()
+        (data, scale), (code,) = run_and_get_code(
+            torch.compile(fn, backend="inductor", fullgraph=True), a, b
+        )
+        expected_data, expected_scale = fn(a, b)
+        self.assertEqual(data.view(torch.uint8), expected_data.view(torch.uint8))
+        self.assertEqual(scale.view(torch.uint8), expected_scale.view(torch.uint8))
+        self.assertGroupedEpilogue(code)
+
+    def test_grouped_reduction_dynamic_shapes(self):
+        n, k = 192, 128
+        b = torch.randn(k, n, device="cuda", dtype=torch.bfloat16)
+
+        def fn(a, b):
+            # A literal group size; dynamic=True would make a captured int symbolic.
+            return flex_gemm(
+                torch.mm,
+                (a, b),
+                lambda acc: (acc, acc.float().view(acc.shape[0], -1, 32).sum(-1)),
+            )
+
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True, dynamic=True)
+        for m in (64, 200):
+            a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+            actual, (code,) = run_and_get_code(compiled, a, b)
+            torch.testing.assert_close(actual, fn(a, b), atol=2e-2, rtol=2e-2)
+            self.assertGroupedEpilogue(code)
+
+    @parametrize("case", ("strided_groups", "group_not_power_of_two", "mixed_axes"))
+    def test_grouped_reduction_falls_back(self, case):
+        m, n, k = 256, 192, 64
+        a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(k, n, device="cuda", dtype=torch.bfloat16)
+
+        def epilogue_fn(acc):
+            x = acc.float()
+            if case == "strided_groups":
+                return acc, x.view(m, 32, n // 32).sum(1)
+            if case == "group_not_power_of_two":
+                return acc, x.view(m, -1, 24).sum(-1)
+            return acc, x.view(m, -1, 32).sum(-1), x.view(-1, 32, n).sum(1)
+
+        with mock.patch.object(lowering, "warning_once") as warn:
+            code = self.compileAndCompare(
+                lambda a, b: flex_gemm(torch.mm, (a, b), epilogue_fn), a, b
+            )
+        self.assertNotIn("epi_full_mask", code)
+        self.assertIn("triton_tem_fused", code)
+        self.assertIn("reductions will not be fused", warn.call_args_list[0].args[1])
+
     @parametrize("case", ("float64", "empty"))
     def test_unsupported_falls_back_to_aten(self, case):
         dtype = torch.float64 if case == "float64" else torch.bfloat16

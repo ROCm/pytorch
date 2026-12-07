@@ -1398,6 +1398,21 @@ def flex_gemm_lowering(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         return process_subgraph_nodes(subgraph.graph_module, list(args))
     from torch._inductor.virtualized import V
 
+    from .triton_epilogue import has_reduction, lower_triton_grouped_epilogue
+
+    if has_reduction(subgraph.graph_module):
+        # Template epilogue fusion takes pointwise epilogues only; reductions
+        # over groups of the tile need the grouped-epilogue template.
+        lowered = lower_triton_grouped_epilogue(
+            body_gemm_op, subgraph, args, autotune=autotune
+        )
+        if not isinstance(lowered, str):
+            return lowered
+        warning_once(
+            log,
+            "FlexGEMM TRITON epilogue reductions will not be fused into the GEMM: %s",
+            lowered,
+        )
     first_new_buffer = len(V.graph.buffers)
     # ATen GEMMs cannot take the epilogue, so offer only Triton templates.
     # Pipelined autotuning cannot benchmark template fusion.

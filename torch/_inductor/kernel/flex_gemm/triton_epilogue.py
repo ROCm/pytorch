@@ -1,0 +1,1074 @@
+"""Fuse FlexGEMM epilogues with tile-local grouped reductions into a Triton GEMM.
+
+Inductor's template epilogue fusion only handles pointwise consumers of the
+GEMM tile. FlexGEMM epilogues may also reduce fixed-size groups of the tile,
+for example ``acc.view(m, -1, G).amax(-1)`` for MX scales or a grouped RMSNorm
+whose reduction feeds the main output. A group of G columns (or rows) never
+crosses a tile when the tile is a multiple of G, so the whole epilogue can run
+on the accumulator in registers.
+
+The epilogue body is lowered on its own with the GEMM result replaced by an
+input placeholder. Its reductions and the intermediates they produce stay local
+to that lowering, and the generated Triton code evaluates each of them on one
+of two tile domains: the grouped tile ``[BLOCK_M, BLOCK_N // G, G]`` (or
+``[BLOCK_M // G, G, BLOCK_N]`` for row groups) and the reduced tile with the
+group lanes removed. Every load the epilogue performs is checked against those
+domains before any kernel is built; anything else makes the lowering fall back
+to the unfused path.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import itertools
+import logging
+from typing import Any, TYPE_CHECKING
+
+import sympy
+
+import torch
+from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import FloorDiv, Mod, ModularIndexing
+
+from ... import config, ir
+from ...codegen.triton import (
+    get_triton_reduction_function,
+    triton_compute_type,
+    triton_store_type,
+    triton_type,
+)
+from ...dependencies import StarDep
+from ...exc import SubgraphLoweringException
+from ...ir import TensorBox
+from ...ops_handler import DefaultHandler
+from ...select_algorithm import (
+    autotune_select_algorithm,
+    TritonTemplate,
+    TritonTemplateKernel,
+)
+from ...subgraph_lowering import PointwiseSubgraphLowering
+from ...utils import sympy_index_symbol
+from ...virtualized import V, WrapperHandler
+from ..mm_common import load_kernel_template, mm_grid
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
+
+
+log = logging.getLogger(__name__)
+
+GROUPED_REDUCTION_TYPES = OrderedSet(["sum", "prod", "max", "min", "any"])
+# Largest group a tile can hold; tl.arange also needs a power of two.
+MAX_GROUP = 256
+
+
+class FlexGemmEpilogueUnsupported(Exception):
+    pass
+
+
+def _reject(reason: str) -> FlexGemmEpilogueUnsupported:
+    return FlexGemmEpilogueUnsupported(reason)
+
+
+def has_reduction(graph_module: torch.fx.GraphModule) -> bool:
+    return any(
+        isinstance(node.target, torch._ops.OpOverload)
+        and torch.Tag.reduction in node.target.tags
+        for node in graph_module.graph.nodes
+        if node.op == "call_function"
+    )
+
+
+class _EpilogueLowering(PointwiseSubgraphLowering):
+    """Lower the epilogue body, keeping realized intermediates local.
+
+    Reductions always realize, which plain pointwise subgraph lowering
+    forbids. Here they become buffers that only this epilogue can see.
+    """
+
+    def __init__(self, gm: torch.fx.GraphModule, prefix: str) -> None:
+        super().__init__(gm, root_graph_lowering=V.graph)
+        self.prefix = prefix
+        self.local_buffers: dict[str, ir.Buffer] = {}
+
+    def register_buffer(self, buffer: ir.Buffer, *, set_name: bool = False) -> str:
+        name = f"{self.prefix}_buf{len(self.local_buffers)}"
+        if set_name:
+            buffer.name = name
+        self.local_buffers[name] = buffer
+        self.buffers.append(buffer)
+        return name
+
+    def register_operation(self, op: ir.Operation) -> str:
+        name = f"{self.prefix}_op{len(self.local_buffers)}"
+        op.operation_name = name
+        return name
+
+    def get_buffer(self, name: str) -> Any:
+        if name in self.local_buffers:
+            return self.local_buffers[name]
+        return self.root_graph.get_buffer(name)
+
+    def try_get_buffer(self, name: str) -> Any:
+        if name in self.local_buffers:
+            return self.local_buffers[name]
+        return self.root_graph.try_get_buffer(name)
+
+    def get_dtype(self, name: str) -> torch.dtype:
+        if name in self.local_buffers:
+            return self.local_buffers[name].get_dtype()
+        return self.root_graph.get_dtype(name)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Domain:
+    """Coordinates of one tile shape the epilogue is evaluated on."""
+
+    name: str
+    ranges: dict[sympy.Symbol, sympy.Expr]
+    block_shape: tuple[str, ...]
+    mask: str
+    # (logical sizes, coordinates) for every buffer shape this domain can read.
+    patterns: tuple[tuple[tuple[sympy.Expr, ...], tuple[sympy.Expr, ...]], ...]
+    # Index comparisons rewrite the grouped coordinate as group * G + lane
+    # so that floor division and modulo by G cancel.
+    split: dict[sympy.Symbol, sympy.Expr] = dataclasses.field(default_factory=dict)
+    split_ranges: dict[sympy.Symbol, sympy.Expr] = dataclasses.field(
+        default_factory=dict
+    )
+
+    @property
+    def block_shape_str(self) -> str:
+        return f"[{', '.join(self.block_shape)}]"
+
+    def coords(self, size: Sequence[sympy.Expr]) -> list[sympy.Expr] | None:
+        sizevars = V.graph.sizevars
+        nonunit = [
+            index
+            for index, dim in enumerate(size)
+            if not sizevars.statically_known_equals(dim, 1)
+        ]
+        for sizes, coords in self.patterns:
+            if len(sizes) == len(nonunit) and all(
+                sizevars.statically_known_equals(size[index], expected)
+                for index, expected in zip(nonunit, sizes)
+            ):
+                result = [sympy.S.Zero] * len(size)
+                for index, coord in zip(nonunit, coords):
+                    result[index] = coord
+                return result
+        return None
+
+    def simplify(self, index: sympy.Expr) -> sympy.Expr:
+        return V.graph.sizevars.simplify_with_ranges(sympy.expand(index), self.ranges)
+
+    def same_index(self, actual: sympy.Expr, expected: sympy.Expr) -> bool:
+        if not self.split:
+            return sympy.expand(self.simplify(actual) - self.simplify(expected)) == 0
+        ranges = {
+            **{s: r for s, r in self.ranges.items() if s not in self.split},
+            **self.split_ranges,
+        }
+
+        def simplify(index: sympy.Expr) -> sympy.Expr:
+            index = sympy.expand(sympy.expand(index).xreplace(self.split))
+            return V.graph.sizevars.simplify_with_ranges(index, ranges)
+
+        return sympy.expand(simplify(actual) - simplify(expected)) == 0
+
+    def uses_coords(self, index: sympy.Expr) -> bool:
+        return bool(index.free_symbols & self.ranges.keys())
+
+    def within(self, index: sympy.Expr) -> bool:
+        """Whether ``index`` uses no tile coordinates of another domain."""
+        return all(
+            s in self.ranges or not s.name.startswith("epi_")
+            for s in index.free_symbols
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class _Grouping:
+    """Groups of ``group`` consecutive columns (axis 1) or rows (axis 0)."""
+
+    axis: int
+    group: int
+    # The [BLOCK_M, BLOCK_N] tile, which reads the accumulator without reshapes.
+    tile: _Domain
+    full: _Domain
+    reduced: _Domain
+    # Symbol indexing the lanes within a group in the full domain.
+    lane: sympy.Symbol
+    prelude: tuple[str, ...]
+
+    @property
+    def reduce_dim(self) -> int:
+        return 2 if self.axis == 1 else 1
+
+    @property
+    def broadcast_suffix(self) -> str:
+        return "[:, :, None]" if self.axis == 1 else "[:, None, :]"
+
+    @property
+    def domains(self) -> tuple[_Domain, ...]:
+        return (self.tile, self.full, self.reduced)
+
+
+_TILE_PRELUDE = ("epi_tm = idx_m", "epi_tn = idx_n")
+
+
+def _tile_domain(axis: int, g: sympy.Integer, m: sympy.Expr, n: sympy.Expr) -> _Domain:
+    sym = sympy_index_symbol
+    tm, tn, tq, tr = sym("epi_tm"), sym("epi_tn"), sym("epi_tq"), sym("epi_tr")
+    if axis == 1:
+        groups = FloorDiv(n, g)
+        group, lane = FloorDiv(tn, g), ModularIndexing(tn, 1, g)
+        patterns = (
+            ((m, n), (tm, tn)),
+            ((m, groups, g), (tm, group, lane)),
+            ((m, groups), (tm, group)),
+        )
+        split = {tn: g * tq + tr}
+    else:
+        groups = FloorDiv(m, g)
+        group, lane = FloorDiv(tm, g), ModularIndexing(tm, 1, g)
+        patterns = (
+            ((m, n), (tm, tn)),
+            ((groups, g, n), (group, lane, tn)),
+            ((groups, n), (group, tn)),
+        )
+        split = {tm: g * tq + tr}
+    return _Domain(
+        "tile",
+        {tm: m, tn: n},
+        ("BLOCK_M", "BLOCK_N"),
+        "mask",
+        patterns,
+        split,
+        {tq: groups, tr: g},
+    )
+
+
+def _make_grouping(axis: int, group: int, m: sympy.Expr, n: sympy.Expr) -> _Grouping:
+    sym = sympy_index_symbol
+    g = sympy.Integer(group)
+    if axis == 1:
+        fm, fg, fr = sym("epi_fm"), sym("epi_fg"), sym("epi_fr")
+        rm, rg = sym("epi_rm"), sym("epi_rg")
+        groups = FloorDiv(n, g)
+        full = _Domain(
+            "full",
+            {fm: m, fg: groups, fr: g},
+            ("BLOCK_M", "BLOCK_N // FLEX_GEMM_GROUP", "FLEX_GEMM_GROUP"),
+            "epi_full_mask",
+            (
+                ((m, n), (fm, g * fg + fr)),
+                ((m, groups, g), (fm, fg, fr)),
+                ((m, groups), (fm, fg)),
+            ),
+        )
+        reduced = _Domain(
+            "reduced",
+            {rm: m, rg: groups},
+            ("BLOCK_M", "BLOCK_N // FLEX_GEMM_GROUP"),
+            "epi_reduced_mask",
+            (((m, groups), (rm, rg)),),
+        )
+        prelude = (
+            "epi_rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(INDEX_DTYPE)",
+            "epi_groups = pid_n * (BLOCK_N // FLEX_GEMM_GROUP) + "
+            "tl.arange(0, BLOCK_N // FLEX_GEMM_GROUP).to(INDEX_DTYPE)",
+            "epi_lanes = tl.arange(0, FLEX_GEMM_GROUP).to(INDEX_DTYPE)",
+            "epi_fm = epi_rows[:, None, None]",
+            "epi_fg = epi_groups[None, :, None]",
+            "epi_fr = epi_lanes[None, None, :]",
+            "epi_full_mask = (epi_fm < M) & (epi_fg * FLEX_GEMM_GROUP + epi_fr < N)",
+            "epi_rm = epi_rows[:, None]",
+            "epi_rg = epi_groups[None, :]",
+            "epi_reduced_mask = (epi_rm < M) & (epi_rg * FLEX_GEMM_GROUP < N)",
+        )
+        tile = _tile_domain(axis, g, m, n)
+        return _Grouping(axis, group, tile, full, reduced, fr, prelude + _TILE_PRELUDE)
+
+    fq, fr, fn = sym("epi_fq"), sym("epi_fr"), sym("epi_fn")
+    rq, rn = sym("epi_rq"), sym("epi_rn")
+    groups = FloorDiv(m, g)
+    full = _Domain(
+        "full",
+        {fq: groups, fr: g, fn: n},
+        ("BLOCK_M // FLEX_GEMM_GROUP", "FLEX_GEMM_GROUP", "BLOCK_N"),
+        "epi_full_mask",
+        (
+            ((m, n), (g * fq + fr, fn)),
+            ((groups, g, n), (fq, fr, fn)),
+            ((groups, n), (fq, fn)),
+        ),
+    )
+    reduced = _Domain(
+        "reduced",
+        {rq: groups, rn: n},
+        ("BLOCK_M // FLEX_GEMM_GROUP", "BLOCK_N"),
+        "epi_reduced_mask",
+        (((groups, n), (rq, rn)),),
+    )
+    prelude = (
+        "epi_groups = pid_m * (BLOCK_M // FLEX_GEMM_GROUP) + "
+        "tl.arange(0, BLOCK_M // FLEX_GEMM_GROUP).to(INDEX_DTYPE)",
+        "epi_lanes = tl.arange(0, FLEX_GEMM_GROUP).to(INDEX_DTYPE)",
+        "epi_cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(INDEX_DTYPE)",
+        "epi_fq = epi_groups[:, None, None]",
+        "epi_fr = epi_lanes[None, :, None]",
+        "epi_fn = epi_cols[None, None, :]",
+        "epi_full_mask = (epi_fq * FLEX_GEMM_GROUP + epi_fr < M) & (epi_fn < N)",
+        "epi_rq = epi_groups[:, None]",
+        "epi_rn = epi_cols[None, :]",
+        "epi_reduced_mask = (epi_rq * FLEX_GEMM_GROUP < M) & (epi_rn < N)",
+    )
+    tile = _tile_domain(axis, g, m, n)
+    return _Grouping(axis, group, tile, full, reduced, fr, prelude + _TILE_PRELUDE)
+
+
+def _nonunit(sizes: Sequence[sympy.Expr]) -> list[sympy.Expr]:
+    return [s for s in sizes if not V.graph.sizevars.statically_known_equals(s, 1)]
+
+
+def _reduction_grouping(
+    reduction: ir.Reduction, m: sympy.Expr, n: sympy.Expr
+) -> tuple[int, int] | None:
+    """(axis, group) of a reduction over groups of the [m, n] tile, if any."""
+    sizevars = V.graph.sizevars
+    reduction_ranges = _nonunit(reduction.reduction_ranges)
+    ranges = _nonunit(reduction.ranges)
+    if len(reduction_ranges) != 1 or len(ranges) != 2:
+        return None
+    group = reduction_ranges[0]
+    if not isinstance(group, sympy.Integer):
+        return None
+    group = int(group)
+    if sizevars.statically_known_equals(
+        ranges[0], m
+    ) and sizevars.statically_known_equals(ranges[1], FloorDiv(n, group)):
+        return 1, group
+    if sizevars.statically_known_equals(
+        ranges[0], FloorDiv(m, group)
+    ) and sizevars.statically_known_equals(ranges[1], n):
+        return 0, group
+    return None
+
+
+class _NullOps(DefaultHandler):
+    """Ops handler for checking an epilogue without generating code."""
+
+    def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        if name in ("masked", "indirect_indexing", "store", "store_reduction"):
+            raise _reject(f"ops.{name} is not supported in grouped epilogues")
+        if name in ("reduction", "scan", "sort", "bucketize"):
+            raise _reject(f"ops.{name} is not supported in grouped epilogues")
+        return "tmp"
+
+
+@dataclasses.dataclass
+class _Output:
+    node: ir.IRNode
+    domain: str
+    # Buffer the value is stored to; None for the main output.
+    target: ir.IRNode | None = None
+    layout: ir.Layout | None = None
+
+
+@dataclasses.dataclass
+class _ExternalReads:
+    deps: list[StarDep]
+
+    def reads_and_writes(self) -> list[StarDep]:
+        return self.deps
+
+
+class FlexGemmGroupedEpilogue:
+    """Everything the template needs to emit a grouped-reduction epilogue.
+
+    Passed to the template as its only subgraph.
+    """
+
+    def __init__(
+        self,
+        grouping: _Grouping,
+        acc_name: str,
+        acc_dtype: torch.dtype,
+        acc_layout: ir.Layout,
+        local_buffers: dict[str, ir.Buffer],
+        external_names: OrderedSet[str],
+        outputs: list[_Output],
+        bias: ir.IRNode | None = None,
+        alpha: float = 1.0,
+        beta: float = 1.0,
+    ) -> None:
+        self.grouping = grouping
+        self.acc_name = acc_name
+        self.acc_dtype = acc_dtype
+        self.acc_layout = acc_layout
+        self.local_buffers = local_buffers
+        self.external_names = external_names
+        self.outputs = outputs
+        # addmm terms applied to the fp32 accumulator, as the GEMM would.
+        self.bias = bias
+        self.alpha = alpha
+        self.beta = beta
+
+    def get_read_writes(self) -> _ExternalReads:
+        return _ExternalReads([StarDep(name) for name in self.external_names])
+
+    def domain(self, name: str) -> _Domain:
+        return next(d for d in self.grouping.domains if d.name == name)
+
+
+class _EpilogueOps(WrapperHandler):
+    """Evaluate epilogue IR on the grouped tile domains.
+
+    With ``kernel=None`` this only checks that every load maps onto a domain;
+    otherwise it emits Triton code into the kernel's compute buffer.
+    """
+
+    def __init__(
+        self,
+        parent: Any,
+        epilogue: FlexGemmGroupedEpilogue,
+        kernel: TritonTemplateKernel | None = None,
+        acc: str | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.epilogue = epilogue
+        self.kernel = kernel
+        self.acc = acc
+        self.current = epilogue.grouping.full
+        self.reduced_values: dict[str, Any] = {}
+        self.upcast = config.triton.codegen_upcast_to_fp32
+
+    @contextlib.contextmanager
+    def in_domain(self, domain: _Domain) -> Iterator[None]:
+        previous, self.current = self.current, domain
+        try:
+            yield
+        finally:
+            self.current = previous
+
+    def emit(self, line: str, dtype: torch.dtype, shape: Sequence[str] | None) -> Any:
+        if self.kernel is None:
+            return "tmp"
+        return self.kernel.cse.generate(
+            self.kernel.compute, line, dtype=dtype, shape=tuple(shape or ())
+        )
+
+    def compute_dtype(self, dtype: torch.dtype) -> torch.dtype:
+        if self.upcast and dtype in (torch.float16, torch.bfloat16):
+            return torch.float32
+        return dtype
+
+    def round_to(self, value: Any, dtype: torch.dtype, shape: Sequence[str]) -> Any:
+        """Round to a buffer's dtype as a store and reload would."""
+        compute = self.compute_dtype(dtype)
+        if compute is dtype:
+            return value
+        return self.emit(
+            f"{value}.to({triton_type(dtype)}).to({triton_type(compute)})",
+            compute,
+            shape,
+        )
+
+    def evaluate(self, node: ir.IRNode, domain: _Domain) -> Any:
+        coords = domain.coords(node.get_size())
+        if coords is None:
+            raise _reject(
+                f"output of shape {list(node.get_size())} does not map onto the "
+                f"{domain.name} grouped tile"
+            )
+        with self.in_domain(domain):
+            return node.make_loader()(coords)
+
+    def load(self, name: str, index: sympy.Expr) -> Any:
+        domain = self.current
+        epilogue = self.epilogue
+        if name == epilogue.acc_name:
+            return self.load_acc(index)
+        if name in epilogue.local_buffers:
+            return self.load_local(epilogue.local_buffers[name], index)
+        if name not in epilogue.external_names:
+            raise _reject(f"epilogue reads {name}, which is not an epilogue input")
+        index = domain.simplify(index)
+        if not domain.within(index):
+            raise _reject(f"capture {name} is indexed outside the {domain.name} tile")
+        dtype = V.graph.get_dtype(name)
+        if self.kernel is None:
+            return "tmp"
+        var = self.kernel.args.input(name)
+        index_str = self.kernel.kexpr(self.kernel.rename_indexing(index))
+        if domain.uses_coords(index):
+            line = (
+                f"tl.load({var} + tl.broadcast_to({index_str}, "
+                f"{domain.block_shape_str}), {domain.mask}, other=0)"
+            )
+            shape: Sequence[str] = domain.block_shape
+        else:
+            line = f"tl.load({var} + ({index_str}))"
+            shape = ()
+        compute = self.compute_dtype(dtype)
+        if compute is not dtype:
+            line += f".to({triton_type(compute)})"
+        return self.emit(line, compute, shape)
+
+    def load_acc(self, index: sympy.Expr) -> Any:
+        epilogue = self.epilogue
+        domain = self.current
+        if domain is epilogue.grouping.reduced:
+            raise _reject("the GEMM result is read on the reduced tile")
+        coords = domain.coords(epilogue.acc_layout.size)
+        if coords is None or not domain.same_index(
+            index, epilogue.acc_layout.make_indexer()(coords)
+        ):
+            raise _reject(
+                "the epilogue reads the GEMM result at an index that is not its "
+                f"own tile element: {index}"
+            )
+        value = self.acc
+        if domain is epilogue.grouping.full:
+            value = f"tl.reshape({value}, ({', '.join(domain.block_shape)}))"
+        if epilogue.alpha != 1:
+            value = f"{value} * {float(epilogue.alpha)!r}"
+        if epilogue.bias is not None:
+            bias = epilogue.bias.make_loader()(coords)
+            bias = f"{bias}.to(tl.float32)"
+            if epilogue.beta != 1:
+                bias = f"{bias} * {float(epilogue.beta)!r}"
+            value = f"{value} + {bias}"
+        dtype = epilogue.acc_dtype
+        compute = self.compute_dtype(dtype)
+        # Round to the GEMM output dtype, as the unfused GEMM would store it.
+        cast = f".to({triton_type(dtype)})"
+        if compute is not dtype:
+            cast += f".to({triton_type(compute)})"
+        return self.emit(f"({value}){cast}", compute, domain.block_shape)
+
+    def load_local(self, buffer: ir.Buffer, index: sympy.Expr) -> Any:
+        domain = self.current
+        coords = domain.coords(buffer.get_size())
+        if coords is None or not domain.same_index(
+            index, buffer.get_layout().make_indexer()(coords)
+        ):
+            raise _reject(
+                f"intermediate {buffer.get_name()} of shape {list(buffer.get_size())} "
+                f"is read off the {domain.name} tile"
+            )
+        data = buffer.data if isinstance(buffer, ir.ComputedBuffer) else None
+        if isinstance(data, ir.Reduction):
+            grouping = self.epilogue.grouping
+            if domain is grouping.tile:
+                # Per-group math would run per element there; the grouped
+                # tile keeps reduced values at [..., 1] until they combine.
+                raise _reject("reductions are read on the grouped tile")
+            value = self.reduce(buffer.get_name(), data)
+            if domain is grouping.reduced:
+                return value
+            return self.emit(
+                f"{value}{grouping.broadcast_suffix}",
+                self.compute_dtype(data.dtype),
+                None,
+            )
+        if isinstance(data, ir.Pointwise):
+            value = data.inner_fn(coords)
+            return self.round_to(value, data.dtype, domain.block_shape)
+        raise _reject(f"intermediate {buffer.get_name()} is not pointwise")
+
+    def reduce(self, name: str, reduction: ir.Reduction) -> Any:
+        if name in self.reduced_values:
+            return self.reduced_values[name]
+        grouping = self.epilogue.grouping
+        if reduction.reduction_type not in GROUPED_REDUCTION_TYPES:
+            raise _reject(
+                f"{reduction.reduction_type} reductions are not supported in "
+                "grouped epilogues"
+            )
+        full = grouping.full
+        index = full.coords(reduction.ranges)
+        reduction_ranges = list(reduction.reduction_ranges)
+        rindex: list[sympy.Expr] = [
+            sympy.S.Zero
+            if V.graph.sizevars.statically_known_equals(size, 1)
+            else grouping.lane
+            for size in reduction_ranges
+        ]
+        if (
+            index is None
+            or rindex.count(grouping.lane) != 1
+            or not V.graph.sizevars.statically_known_equals(
+                reduction_ranges[rindex.index(grouping.lane)], grouping.group
+            )
+        ):
+            raise _reject(f"reduction {name} does not reduce one group of the tile")
+        # The group lanes may not leak into the reduced coordinates.
+        for coord in index:
+            if grouping.lane in coord.free_symbols:
+                raise _reject(f"reduction {name} does not reduce one group of the tile")
+        with self.in_domain(full):
+            value = reduction.inner_fn(index, rindex)
+        dtype = reduction.dtype
+        compute = self.compute_dtype(dtype)
+        result = self.emit(
+            f"{get_triton_reduction_function(reduction.reduction_type)}("
+            f"tl.broadcast_to({value}, {full.block_shape_str}), "
+            f"{grouping.reduce_dim}).to({triton_compute_type(compute)})",
+            compute,
+            grouping.reduced.block_shape,
+        )
+        result = self.round_to(result, dtype, grouping.reduced.block_shape)
+        self.reduced_values[name] = result
+        return result
+
+    def index_expr(self, expr: sympy.Expr, dtype: torch.dtype) -> Any:
+        domain = self.current
+        expr = domain.simplify(expr)
+        if not domain.within(expr):
+            raise _reject(f"index expression {expr} is outside the {domain.name} tile")
+        if self.kernel is None:
+            return "tmp"
+        expr_str = self.kernel.kexpr(self.kernel.rename_indexing(expr))
+        if domain.uses_coords(expr):
+            return self.emit(
+                f"tl.broadcast_to({expr_str}, {domain.block_shape_str})"
+                f".to({triton_type(dtype)})",
+                dtype,
+                domain.block_shape,
+            )
+        return self.emit(
+            f"tl.full([], {expr_str}, {triton_type(dtype)})",
+            dtype,
+            (),
+        )
+
+    def indirect_indexing(self, *args: Any, **kwargs: Any) -> Any:
+        raise _reject("indirect indexing is not supported in grouped epilogues")
+
+    def masked(self, *args: Any, **kwargs: Any) -> Any:
+        raise _reject("masked loads are not supported in grouped epilogues")
+
+    def store(self, *args: Any, **kwargs: Any) -> Any:
+        raise _reject("stores are not supported in grouped epilogues")
+
+    def emit_output(self, output: _Output) -> str | None:
+        """Evaluate one output. Returns the store line for aux outputs."""
+        domain = self.epilogue.domain(output.domain)
+        value = self.evaluate(output.node, domain)
+        dtype = output.node.get_dtype()
+        if output.target is None:
+            value = f"tl.broadcast_to({value}, {domain.block_shape_str})"
+            if domain is not self.epilogue.grouping.tile:
+                value = f"tl.reshape({value}, (BLOCK_M, BLOCK_N))"
+            return self.emit(
+                f"{value}.to({triton_store_type(dtype)})",
+                dtype,
+                ("BLOCK_M", "BLOCK_N"),
+            )
+        coords = None if output.layout is None else domain.coords(output.layout.size)
+        if coords is None:
+            raise AssertionError("aux outputs are planned on a domain they map onto")
+        index = domain.simplify(output.layout.make_indexer()(coords))
+        if self.kernel is None:
+            return None
+        var = self.kernel.args.input(output.target.get_name())
+        index_str = self.kernel.kexpr(self.kernel.rename_indexing(index))
+        shape = domain.block_shape_str
+        return (
+            f"tl.store({var} + tl.broadcast_to({index_str}, {shape}), "
+            f"tl.broadcast_to({value}, {shape}).to({triton_store_type(dtype)}), "
+            f"{domain.mask})"
+        )
+
+
+class FlexGemmEpilogueTemplateKernel(TritonTemplateKernel):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._register_extra_template_env_fns(
+            self.flex_gemm_def_kernel, self.flex_gemm_epilogue
+        )
+
+    def flex_gemm_def_kernel(self) -> str:
+        """def_kernel naming the epilogue inputs and aux outputs after A and B."""
+        extra = [f"EPI_IN{i}" for i in range(len(self.input_nodes) - 2)]
+        return self.def_kernel("A", "B", *extra)
+
+    def flex_gemm_epilogue(self, acc: str, output: str) -> str:
+        """Emit the grouped epilogue, leaving the main output tile in ``output``."""
+        epilogue = self.subgraphs[0] if self.subgraphs else None
+        if not isinstance(epilogue, FlexGemmGroupedEpilogue):
+            raise AssertionError("expected the grouped epilogue as the only subgraph")
+        with self.create_subgraph_body("flex_gemm_epilogue"):
+            for line in epilogue.grouping.prelude:
+                self.body.writeline(line)
+            handler = _EpilogueOps(V.ops, epilogue, self, acc)
+            main = None
+            stores = []
+            with V.set_ops_handler(handler):
+                for out in epilogue.outputs:
+                    result = handler.emit_output(out)
+                    if out.target is None:
+                        main = result
+                    else:
+                        stores.append(result)
+            self.codegen_body()
+            for line in stores:
+                self.body.writeline(line)
+            self.body.writeline(f"{output} = {main}")
+            code = self.body.getvalue()
+        self.cse.invalidate(OrderedSet())
+        return code
+
+
+class FlexGemmEpilogueTemplate(TritonTemplate):
+    kernel_type = FlexGemmEpilogueTemplateKernel
+
+
+def _template_source() -> str:
+    source = load_kernel_template("triton_mm")
+    def_kernel = '{{def_kernel("A", "B")}}'
+    if source.count(def_kernel) != 1:
+        raise AssertionError("triton_mm template def_kernel call changed")
+    source = source.replace(def_kernel, "{{flex_gemm_def_kernel()}}")
+    store = (
+        '{{store_output(("idx_m", "idx_n"), "acc", "mask", '
+        'val_shape=("BLOCK_M", "BLOCK_N"))}}'
+    )
+    if source.count(store) != 1:
+        raise AssertionError("triton_mm template store_output call changed")
+    return source.replace(
+        store,
+        '{{flex_gemm_epilogue("acc", "main_val") | indent_except_first(1)}}\n'
+        '    {{store_output(("idx_m", "idx_n"), "main_val", "mask", '
+        'val_shape=("BLOCK_M", "BLOCK_N"))}}',
+    )
+
+
+flex_gemm_grouped_epilogue_template = FlexGemmEpilogueTemplate(
+    name="flex_gemm_grouped_epilogue",
+    grid=mm_grid,
+    source=_template_source(),
+)
+
+_epilogue_counter = itertools.count()
+
+
+def _copy_graph_module(gm: torch.fx.GraphModule) -> torch.fx.GraphModule:
+    graph = torch.fx.Graph()
+    output = graph.graph_copy(gm.graph, {})
+    graph.output(output)
+    return torch.fx.GraphModule(gm, graph)
+
+
+def _mm_configs(
+    mat1: ir.IRNode, mat2: ir.IRNode, grouping: _Grouping, autotune: bool
+) -> list[dict[str, Any]]:
+    """Inductor's mm configs whose tiles hold whole groups."""
+    from ...kernel_inputs import MMKernelInputs
+    from ..mm import mm_template
+
+    with config.patch(
+        max_autotune=True,
+        max_autotune_gemm_backends="TRITON",
+        max_autotune_gemm_search_space="EXHAUSTIVE" if autotune else "DEFAULT",
+    ):
+        ktcs = list(V.choices.get_ktc(MMKernelInputs([mat1, mat2]), mm_template, "mm"))
+    block = "BLOCK_N" if grouping.axis == 1 else "BLOCK_M"
+    configs = []
+    fallback = None
+    for ktc in ktcs:
+        kwargs = {**ktc.params.to_kwargs(), **ktc.extra_kwargs}
+        fallback = fallback or kwargs
+        if kwargs[block] % grouping.group == 0:
+            configs.append(kwargs)
+    if not configs and fallback is not None:
+        configs.append({**fallback, block: max(fallback[block], grouping.group)})
+    seen = OrderedSet[tuple[Any, ...]]()
+    unique = []
+    for kwargs in configs:
+        key = tuple(sorted((k, repr(v)) for k, v in kwargs.items()))
+        if key not in seen:
+            seen.add(key)
+            unique.append(kwargs)
+    return unique
+
+
+def _choose_domain(
+    epilogue: FlexGemmGroupedEpilogue, out: _Output, *, use_tile: bool
+) -> None:
+    """Pick the first domain, in order of preference, that ``out`` maps onto.
+
+    The reduced tile suits compressed outputs. Full-size outputs that read no
+    reduction can also use the plain tile, which reads the accumulator without
+    reshaping it; whether that beats one shared grouped layout depends on the
+    tile config, so autotuning sees both.
+    """
+    grouping = epilogue.grouping
+    tile = (grouping.tile,) if use_tile else ()
+    if out.layout is None:
+        size = out.node.get_size()
+        candidates = (*tile, grouping.full)
+    else:
+        size = out.layout.size
+        candidates = (grouping.reduced, *tile, grouping.full)
+    error = None
+    for domain in candidates:
+        if domain.coords(size) is None:
+            continue
+        out.domain = domain.name
+        checker = _EpilogueOps(_NullOps(), epilogue)
+        try:
+            with V.set_ops_handler(checker):
+                checker.emit_output(out)
+            return
+        except FlexGemmEpilogueUnsupported as e:
+            error = e
+    raise error or _reject(
+        f"output of shape {list(size)} is neither the GEMM output shape nor one "
+        "of its grouped shapes"
+    )
+
+
+def lower_triton_grouped_epilogue(
+    body_gemm_op: Any,
+    subgraph: Any,
+    args: Sequence[Any],
+    *,
+    autotune: bool,
+) -> Any:
+    """Lower a TRITON FlexGEMM whose epilogue has grouped reductions.
+
+    Returns the lowered outputs, or a string saying why the epilogue cannot be
+    fused this way; nothing is added to the graph in that case.
+    """
+    try:
+        return _lower(body_gemm_op, subgraph, args, autotune=autotune)
+    except FlexGemmEpilogueUnsupported as e:
+        return str(e)
+
+
+def _lower(
+    body_gemm_op: Any, subgraph: Any, args: Sequence[Any], *, autotune: bool
+) -> Any:
+    from ...lowering import empty_strided
+    from ...select_algorithm import realize_inputs
+    from ...lowering import expand
+    from .lowering import flex_gemm_autotune_view_input
+
+    aten = torch.ops.aten
+    if body_gemm_op not in (aten.mm.default, aten.addmm.default):
+        raise _reject(f"grouped epilogues support mm and addmm, not {body_gemm_op}")
+    gm = _copy_graph_module(subgraph.graph_module)
+    placeholders = gm.graph.find_nodes(op="placeholder")
+    placeholder_args = dict(zip(placeholders, args, strict=True))
+    gemm_nodes = gm.graph.find_nodes(op="call_function", target=body_gemm_op)
+    if len(gemm_nodes) != 1:
+        raise _reject("the epilogue body must contain exactly one GEMM")
+    gemm = gemm_nodes[0]
+    if any(arg not in placeholder_args for arg in gemm.args):
+        raise _reject("GEMM operands must be FlexGEMM inputs")
+    if any(node.op == "get_attr" for node in gm.graph.nodes):
+        raise _reject("epilogue constants are not supported")
+    bias_node = None
+    alpha = beta = 1.0
+    if body_gemm_op is aten.addmm.default:
+        bias_node, *operands = gemm.args
+        alpha = gemm.kwargs.get("alpha", 1.0)
+        beta = gemm.kwargs.get("beta", 1.0)
+    else:
+        operands = gemm.args
+    mat1, mat2 = realize_inputs(*(placeholder_args[arg] for arg in operands))
+    acc_dtype = mat1.get_dtype()
+    m, _ = mat1.get_size()
+    _, n = mat2.get_size()
+    device = mat1.get_device_or_error()
+
+    prefix = f"flex_gemm_epi{next(_epilogue_counter)}"
+    acc_name = f"{prefix}_acc"
+    acc_layout = ir.FixedLayout(device, acc_dtype, [m, n], [n, 1])
+    acc = TensorBox.create(ir.InputBuffer(name=acc_name, layout=acc_layout))
+    with gm.graph.inserting_before(placeholders[0]):
+        acc_node = gm.graph.placeholder(acc_name)
+    gemm.replace_all_uses_with(acc_node)
+    gm.graph.erase_node(gemm)
+    gm.recompile()
+
+    captures: list[ir.IRNode] = []
+    bias = None
+    if bias_node is not None and beta != 0:
+        realized_bias = ir.TemplateBuffer.realize_template_input(
+            placeholder_args[bias_node]
+        )
+        captures.append(realized_bias)
+        bias = expand(TensorBox(realized_bias), [m, n])
+    local_args = []
+    for node, arg in placeholder_args.items():
+        if isinstance(arg, TensorBox) and node.users:
+            realized = ir.TemplateBuffer.realize_template_input(arg)
+            if all(c.get_name() != realized.get_name() for c in captures):
+                captures.append(realized)
+            arg = (
+                TensorBox.create(realized)
+                if isinstance(realized, ir.Buffer)
+                else TensorBox(realized)
+            )
+        local_args.append(arg)
+
+    lowering = _EpilogueLowering(gm, prefix)
+    try:
+        with (
+            V.set_graph_handler(lowering),
+            config.patch(unroll_reductions_threshold=1, split_reductions=False),
+        ):
+            lowering.run(acc, *local_args)
+    except (NotImplementedError, SubgraphLoweringException) as e:
+        raise _reject(f"the epilogue cannot be lowered locally: {e}") from e
+    except Exception as e:
+        from ...exc import LoweringException
+
+        if isinstance(e, LoweringException):
+            raise _reject(f"the epilogue cannot be lowered locally: {e}") from e
+        raise
+
+    for buffer in lowering.local_buffers.values():
+        if not (
+            isinstance(buffer, ir.ComputedBuffer)
+            and isinstance(buffer.data, (ir.Pointwise, ir.Reduction))
+        ):
+            raise _reject(f"the epilogue creates a {type(buffer).__name__}")
+        buffer.freeze_layout()
+    reductions = [
+        buffer.data
+        for buffer in lowering.local_buffers.values()
+        if isinstance(buffer.data, ir.Reduction)
+    ]
+    if not reductions:
+        raise _reject("the epilogue has no grouped reduction")
+    groupings = OrderedSet(
+        _reduction_grouping(reduction, m, n) for reduction in reductions
+    )
+    if len(groupings) != 1 or None in groupings:
+        shapes = ", ".join(
+            f"{list(r.ranges)} over {list(r.reduction_ranges)}" for r in reductions
+        )
+        raise _reject(
+            "all epilogue reductions must reduce the same fixed-size groups of "
+            f"the [{m}, {n}] GEMM rows or columns, got {shapes}"
+        )
+    ((axis, group),) = groupings
+    if group > MAX_GROUP or group & (group - 1):
+        raise _reject(f"group size {group} must be a power of two up to {MAX_GROUP}")
+    # The epilogue's own view of the GEMM result already requires this.
+    if not V.graph.sizevars.guard_or_false(
+        sympy.Eq(Mod(n if axis == 1 else m, group), 0)
+    ):
+        raise _reject("the grouped GEMM dimension must be a multiple of the group size")
+    grouping = _make_grouping(axis, group, m, n)
+
+    outputs = lowering.graph_outputs
+    output_nodes = [*outputs] if isinstance(outputs, (list, tuple)) else [outputs]
+    # The untouched body keeps fake-tensor metadata for every output.
+    out_fx = subgraph.graph_module.graph.find_nodes(op="output")[0].args[0]
+    out_fx = [*out_fx] if isinstance(out_fx, (list, tuple)) else [out_fx]
+    if not all(isinstance(node, TensorBox) for node in output_nodes):
+        raise _reject("epilogue outputs must be tensors")
+    sizevars = V.graph.sizevars
+    main_node = output_nodes[0]
+    main_size = main_node.get_size()
+    if len(main_size) != 2 or not (
+        sizevars.statically_known_equals(main_size[0], m)
+        and sizevars.statically_known_equals(main_size[1], n)
+    ):
+        raise _reject("the main epilogue output must have the GEMM output shape")
+
+    planned = [_Output(main_node, "tile")]
+    aux_layouts = []
+    for node, fx_node in zip(output_nodes[1:], out_fx[1:], strict=True):
+        meta = fx_node.meta["val"]
+        layout = ir.FixedLayout(
+            device,
+            meta.dtype,
+            ir.convert_shape_to_inductor(meta.shape),
+            ir.convert_shape_to_inductor(meta.stride()),
+        )
+        planned.append(_Output(node, "reduced", layout=layout))
+        aux_layouts.append(layout)
+
+    external_names = OrderedSet(capture.get_name() for capture in captures)
+    variants: dict[bool, FlexGemmGroupedEpilogue] = {}
+    for use_tile in (False, True):
+        outs = [dataclasses.replace(out) for out in planned]
+        epilogue = FlexGemmGroupedEpilogue(
+            grouping,
+            acc_name,
+            acc_dtype,
+            acc_layout,
+            lowering.local_buffers,
+            external_names,
+            outs,
+            bias=bias,
+            alpha=alpha,
+            beta=beta,
+        )
+        for out in outs:
+            _choose_domain(epilogue, out, use_tile=use_tile)
+        if not use_tile or any(out.domain == "tile" for out in outs):
+            variants[use_tile] = epilogue
+    # Checks are done; from here on the call lowers to the fused template.
+    aux_targets = []
+    for index, layout in enumerate(aux_layouts, start=1):
+        aux = empty_strided(
+            layout.size, layout.stride, dtype=layout.dtype, device=device
+        )
+        target = ir.TemplateBuffer.realize_template_input(aux)
+        for epilogue in variants.values():
+            epilogue.outputs[index].target = target
+        aux_targets.append((aux, target))
+    main_meta = out_fx[0].meta["val"]
+    layout = ir.FixedLayout(
+        device,
+        main_meta.dtype,
+        [m, n],
+        ir.convert_shape_to_inductor(main_meta.stride()),
+    )
+    aux_nodes = [target for _, target in aux_targets]
+    input_nodes = [mat1, mat2, *captures, *aux_nodes]
+    choices: list[Any] = []
+    for kwargs, (use_tile, epilogue) in itertools.product(
+        _mm_configs(mat1, mat2, grouping, autotune), variants.items()
+    ):
+        error = flex_gemm_grouped_epilogue_template.maybe_append_choice(
+            choices,
+            input_nodes=input_nodes,
+            layout=layout,
+            mutated_inputs=aux_nodes or None,
+            subgraphs=[epilogue],
+            FLEX_GEMM_GROUP=group,
+            FLEX_GEMM_TILE_OUTPUTS=use_tile,
+            **kwargs,
+        )
+        if error is not None:
+            log.debug("FlexGEMM grouped epilogue config failed: %s", error)
+    if not choices:
+        raise AssertionError("no FlexGEMM grouped epilogue config could be generated")
+    input_gen_fns = {
+        index: flex_gemm_autotune_view_input
+        for index, input_node in enumerate(input_nodes)
+        if isinstance(input_node, ir.ReinterpretView)
+    }
+    result, _ = autotune_select_algorithm(
+        "flex_gemm_grouped_epilogue",
+        choices,
+        input_nodes,
+        layout,
+        input_gen_fns=input_gen_fns or None,
+        return_multi_template=False,
+    )
+    results = [result, *(aux for aux, _ in aux_targets)]
+    if isinstance(outputs, (list, tuple)):
+        return type(outputs)(results)
+    return results[0]
