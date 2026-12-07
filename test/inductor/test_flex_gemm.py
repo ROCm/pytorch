@@ -12318,7 +12318,143 @@ class TestFlexGemmTritonFusedEpilogueDevice(TestCase):
             )
         self.assertNotIn("epi_full_mask", code)
         self.assertIn("triton_tem_fused", code)
-        self.assertIn("reductions will not be fused", warn.call_args_list[0].args[1])
+        self.assertIn(
+            "grouped epilogue will not be fused", warn.call_args_list[0].args[1]
+        )
+
+    @staticmethod
+    def interleavedLanes(acc, group):
+        grouped = acc.view(acc.shape[0], acc.shape[1] // group, group)
+        return tuple(grouped.select(-1, index) for index in range(group))
+
+    @parametrize(
+        "case",
+        (
+            "sum_group2",
+            "sum_group4",
+            "swiglu",
+            "single_lane",
+            "mixed_sources",
+            "with_reduction",
+            "addmm_swiglu",
+        ),
+    )
+    def test_output_contraction(self, case):
+        m, n, k = 256, 512, 64
+        a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(k, n, device="cuda", dtype=torch.bfloat16)
+        bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
+        lanes_of = self.interleavedLanes
+
+        def epilogue_fn(acc):
+            if case in ("sum_group2", "sum_group4"):
+                lanes = lanes_of(acc, 2 if case == "sum_group2" else 4)
+                return sum(lanes[1:], lanes[0])
+            if case in ("swiglu", "addmm_swiglu"):
+                gate, up = lanes_of(acc, 2)
+                return F.silu(gate) * up
+            if case == "single_lane":
+                return lanes_of(acc, 4)[1]
+            if case == "mixed_sources":
+                squared = acc.square().view(m, n // 4, 4)
+                return squared[..., 0] - lanes_of(acc, 4)[1]
+            return lanes_of(acc, 8)[3] * 2, acc.float().view(m, -1, 8).amax(-1)
+
+        def fn(bias, a, b):
+            if case == "addmm_swiglu":
+                return flex_gemm(torch.addmm, (bias, a, b), epilogue_fn)
+            return flex_gemm(torch.mm, (a, b), epilogue_fn)
+
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+        actual, (code,) = run_and_get_code(compiled, bias, a, b)
+        self.assertGroupedEpilogue(code)
+        # Lane sums of large products round differently in bf16 eager, so
+        # bound the error by eager's own distance from a float64 reference.
+        eager = fn(bias, a, b)
+        reference = fn(bias.double(), a.double(), b.double())
+        if case != "with_reduction":
+            actual, eager, reference = (actual,), (eager,), (reference,)
+        for result, low, high in zip(actual, eager, reference, strict=True):
+            self.assertEqual(result.shape, low.shape)
+            error = (result.double() - high).abs().max().item()
+            eager_error = (low.double() - high).abs().max().item()
+            self.assertLessEqual(error, 1.5 * eager_error + 1e-2)
+
+    @parametrize(
+        "case", ("stack2", "stack4", "cat", "cat_bool", "local_reduce", "addmm")
+    )
+    def test_output_expansion(self, case):
+        m, n, k = 256, 192, 64
+        a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(k, n, device="cuda", dtype=torch.bfloat16)
+        bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
+        h = torch.randn(m, n, device="cuda", dtype=torch.bfloat16)
+
+        def epilogue_fn(acc):
+            if case in ("stack2", "addmm"):
+                return torch.stack([acc, acc.relu()], -1).view(m, -1)
+            if case == "stack4":
+                return torch.stack([acc, acc * 2, acc.relu(), -acc], -1).view(m, -1)
+            if case == "cat":
+                return torch.cat([acc.float(), acc.float() * 2], -1)
+            if case == "cat_bool":
+                return torch.cat([acc > 0, acc <= 0], -1), acc.relu().float()
+            # The grouped partials read the GEMM-shaped lanes before packing.
+            scaled = acc.float() * h.float()
+            packed = torch.stack([scaled, acc.float()], -1).view(m, -1)
+            return packed.to(acc.dtype), scaled.view(m, -1, 8).sum(-1)
+
+        def fn(bias, a, b):
+            if case == "addmm":
+                return flex_gemm(torch.addmm, (bias, a, b), epilogue_fn)
+            return flex_gemm(torch.mm, (a, b), epilogue_fn)
+
+        code = self.compileAndCompare(fn, bias, a, b)
+        self.assertGroupedEpilogue(code)
+        # Each lane's cat/stack mask folds statically.
+        self.assertNotIn("tl.where", code)
+
+    @parametrize("case", ("swiglu", "stack", "cat"))
+    def test_output_transform_dynamic_shapes(self, case):
+        k = 64
+
+        def epilogue_fn(acc):
+            if case == "swiglu":
+                grouped = acc.view(acc.shape[0], acc.shape[1] // 2, 2)
+                return F.silu(grouped[..., 0]) * grouped[..., 1]
+            if case == "stack":
+                return torch.stack([acc, acc.relu()], -1).view(acc.shape[0], -1)
+            return torch.cat([acc, acc * 2], -1)
+
+        def fn(a, b):
+            return flex_gemm(torch.mm, (a, b), epilogue_fn)
+
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True, dynamic=True)
+        for m, n in ((256, 512), (200, 384)):
+            a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+            b = torch.randn(k, n, device="cuda", dtype=torch.bfloat16)
+            actual, (code,) = run_and_get_code(compiled, a, b)
+            torch.testing.assert_close(actual, fn(a, b), atol=2e-2, rtol=2e-2)
+            self.assertGroupedEpilogue(code)
+
+    def test_chunked_output_contraction_falls_back(self):
+        # Chunked lanes need B's columns permuted, which the template lacks.
+        m, n, k = 256, 512, 64
+        a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(k, n, device="cuda", dtype=torch.bfloat16)
+
+        def epilogue_fn(acc):
+            gate, up = acc.chunk(2, dim=-1)
+            return F.silu(gate) * up
+
+        with mock.patch.object(lowering, "warning_once") as warn:
+            code = self.compileAndCompare(
+                lambda a, b: flex_gemm(torch.mm, (a, b), epilogue_fn), a, b
+            )
+        self.assertNotIn("epi_full_mask", code)
+        self.assertIn("not a fixed lane of its group", warn.call_args_list[0].args[-1])
 
     @parametrize("case", ("float64", "empty"))
     def test_unsupported_falls_back_to_aten(self, case):
