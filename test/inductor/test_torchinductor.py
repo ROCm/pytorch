@@ -92,6 +92,7 @@ from torch.testing._internal.common_cuda import (
 from torch.testing._internal.common_device_type import (
     e4m3_type,
     expectedFailureXPU,
+    instantiate_device_type_tests,
     largeTensorTest,
 )
 from torch.testing._internal.common_dtype import (
@@ -343,6 +344,115 @@ def get_post_grad_graph(f, inputs):
         f(*inputs)
     post_grad_graph = "\n".join(log_stream.getvalue().strip().split("\n")[3:]).strip()
     return post_grad_graph
+
+
+class TestMaskedIndexRemainder(InductorTestCase):
+    @config.patch(simplify_masked_index_remainder=True)
+    def test_mutation_between_index_and_load(self):
+        from torch._inductor.fx_passes.post_grad import simplify_masked_index_remainder
+
+        graph = torch.fx.Graph()
+        table = graph.placeholder("table")
+        i = graph.placeholder("index")
+        i.meta["val"] = torch.empty(4, dtype=torch.int64)
+        wrapped = graph.call_function(aten.remainder.Scalar, (i, 4))
+        lower = graph.call_function(aten.ge.Scalar, (i, 0))
+        upper = graph.call_function(aten.lt.Scalar, (i, 4))
+        mask = graph.call_function(aten.bitwise_and.Tensor, (lower, upper))
+        graph.call_function(aten.add_.Scalar, (i, 1))
+        load = graph.call_function(
+            aten._unsafe_masked_index.default, (table, mask, [wrapped], 0)
+        )
+        graph.output(load)
+        simplify_masked_index_remainder(graph)
+        self.assertIs(load.args[2][0], wrapped)
+
+    @requires_gpu_and_triton
+    @parametrize(
+        "mode", ("iota", "both_bounds", "upper_only", "wrong_bound", "shared", "off")
+    )
+    def test_masked_index_remainder(self, device, mode):
+        period = 113
+
+        def fn(table, signed):
+            i = (
+                signed
+                if mode in ("both_bounds", "upper_only")
+                else torch.arange(128, device=table.device).reshape(4, 32)
+            )
+            wrapped = i % period
+            mask = i < (period + 1 if mode == "wrong_bound" else period)
+            if mode == "both_bounds":
+                mask = mask & (i >= 0)
+            v = aten._unsafe_masked_index(table, mask, [wrapped], -2.0)
+            return (v + wrapped if mode == "shared" else v).sum(-1)
+
+        observed = []
+
+        def capture(graph):
+            for node in graph.find_nodes(
+                op="call_function", target=aten._unsafe_masked_index.default
+            ):
+                observed.append(node.args[2][0].target == aten.remainder.Scalar)
+
+        x = torch.arange(period, device=device, dtype=torch.float32)
+        signed = torch.arange(-64, 64, device=device).reshape(4, 32)
+        with config.patch(
+            {
+                "simplify_masked_index_remainder": mode != "off",
+                "post_grad_custom_post_pass": capture,
+                "fx_graph_cache": False,
+            }
+        ):
+            actual = torch.compile(fn, fullgraph=True)(x, signed)
+        self.assertEqual(actual, fn(x, signed))
+        self.assertEqual(observed, [mode in ("off", "upper_only", "wrong_bound")])
+
+    @requires_gpu_and_triton
+    @parametrize(
+        "kind", ("short", "wide", "signed", "signed_short", "mean", "sum64", "dynamic")
+    )
+    def test_automatic_policy(self, device, kind):
+        width = 32769 if kind in ("wide", "mean", "sum64") else 4099
+        rows = 16
+        if kind == "signed_short":
+            width, rows = 1024, 127
+        period = (rows - 1) * width + 17
+
+        def fn(table, signed):
+            if kind in ("signed", "signed_short", "dynamic"):
+                i = signed
+                mask = (i >= 0) & (i < period)
+            else:
+                i = torch.arange(rows * width, device=table.device).view(rows, width)
+                mask = i < period
+            values = aten._unsafe_masked_index(table, mask, [i % period], 0)
+            if kind == "sum64":
+                return values.sum(-1, dtype=torch.float64)
+            return values.mean(-1) if kind == "mean" else values.sum(-1)
+
+        rewritten = []
+
+        def capture(graph):
+            for load in graph.find_nodes(
+                op="call_function", target=aten._unsafe_masked_index.default
+            ):
+                rewritten.append(load.args[2][0].target != aten.remainder.Scalar)
+
+        table = torch.randint(0, 8, (period,), device=device).float()
+        indices = torch.randint(-period, period + 1, (rows, width), device=device)
+        with config.patch(post_grad_custom_post_pass=capture, fx_graph_cache=False):
+            actual = torch.compile(fn, fullgraph=True, dynamic=kind == "dynamic")(
+                table, indices
+            )
+        self.assertEqual(actual, fn(table, indices))
+        eligible_device = config.use_masked_index_remainder_default(table.device)
+        self.assertEqual(rewritten, [eligible_device and kind in ("wide", "signed")])
+
+
+instantiate_device_type_tests(
+    TestMaskedIndexRemainder, globals(), only_for=("cuda", "xpu")
+)
 
 
 class TestCase(InductorTestCase):

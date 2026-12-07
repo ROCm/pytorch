@@ -1633,6 +1633,15 @@ class FxGraphHashDetails:
         # Also hash on various system info (including the triton compiler version).
         self.torch_version = torch_key()
         self.system_info = CacheBase.get_system()
+        if config.simplify_masked_index_remainder is None and torch.version.hip:
+            # ROCm's system_info records the ISA. Two device models can share it.
+            self.masked_remainder_devices = tuple(
+                index
+                for index in range(torch.cuda.device_count())
+                if config.use_masked_index_remainder_default(
+                    torch.device("cuda", index)
+                )
+            )
         self.inductor_config = config.save_config_portable(
             ignore_private_configs=False, readonly_values=True
         )
