@@ -440,6 +440,43 @@ TRITON_SCALED_MM_RECIPES = (_TENSORWISE, _ROWWISE)
 TRITON_SCALED_MM_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 
 
+_MX_BLOCKWISE = torch.nn.functional.ScalingType.BlockWise1x32.value
+# MX data dtypes tl.dot_scaled multiplies with e8m0 scales of 32-element blocks.
+TRITON_MX_SCALED_MM_DTYPES = (
+    torch.float8_e4m3fn,
+    torch.float8_e5m2,
+    torch.float4_e2m1fn_x2,
+)
+
+
+def _validate_triton_mx_scaled_mm(
+    mat_a: torch.Tensor,
+    mat_b: torch.Tensor,
+    scale_a: Sequence[torch.Tensor],
+    scale_b: Sequence[torch.Tensor],
+    swizzle_a: Sequence[int],
+    swizzle_b: Sequence[int],
+) -> None:
+    if any(swizzle != _NO_SWIZZLE for swizzle in (*swizzle_a, *swizzle_b)):
+        raise NotImplementedError(
+            "TRITON FlexGEMM MX scaled-mm requires NO_SWIZZLE [rows, K / 32] scales"
+        )
+    if len(scale_a) != 1 or len(scale_b) != 1:
+        raise NotImplementedError(
+            "TRITON FlexGEMM scaled-mm requires one scale per operand"
+        )
+    if (
+        mat_a.dtype is not mat_b.dtype
+        or mat_a.dtype not in TRITON_MX_SCALED_MM_DTYPES
+        or scale_a[0].dtype is not torch.float8_e8m0fnu
+        or scale_b[0].dtype is not torch.float8_e8m0fnu
+    ):
+        raise NotImplementedError(
+            "TRITON FlexGEMM MX scaled-mm requires matching float8_e4m3fn, "
+            "float8_e5m2 or float4_e2m1fn_x2 data and float8_e8m0fnu scales"
+        )
+
+
 def validate_triton_scaled_mm(
     mat_a: torch.Tensor,
     mat_b: torch.Tensor,
@@ -451,13 +488,18 @@ def validate_triton_scaled_mm(
     swizzle_b: Sequence[int],
 ) -> None:
     """Validate scaled-mm operands for Inductor's Triton scaled-mm templates."""
+    if tuple(recipe_a) == tuple(recipe_b) == (_MX_BLOCKWISE,):
+        _validate_triton_mx_scaled_mm(
+            mat_a, mat_b, scale_a, scale_b, swizzle_a, swizzle_b
+        )
+        return
     if not all(
         len(recipe) == 1 and recipe[0] in TRITON_SCALED_MM_RECIPES
         for recipe in (recipe_a, recipe_b)
     ):
         raise NotImplementedError(
             "TRITON FlexGEMM scaled-mm requires one TensorWise or RowWise recipe "
-            "per operand"
+            "per operand, or BlockWise1x32 MX recipes for both"
         )
     if any(swizzle != _NO_SWIZZLE for swizzle in (*swizzle_a, *swizzle_b)):
         raise NotImplementedError("TRITON FlexGEMM scaled-mm requires NO_SWIZZLE")

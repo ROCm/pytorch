@@ -142,7 +142,7 @@ TRITON_FLEX_GEMM_DTYPES = {
     torch.ops.aten.baddbmm.default: _TRITON_DENSE_DTYPES,
     torch.ops.aten._grouped_mm.default: OrderedSet([torch.bfloat16]),
     torch.ops.aten._scaled_mm_v2.default: OrderedSet(
-        [torch.float8_e4m3fn, torch.float8_e5m2]
+        [torch.float8_e4m3fn, torch.float8_e5m2, torch.float4_e2m1fn_x2]
     ),
 }
 # GEMM configs benchmarked with the fused epilogue when autotune=False; the
@@ -160,6 +160,15 @@ def _has_triton_fp8_support() -> bool:
             "gfx94"
         )
     return torch.cuda.get_device_capability() >= (8, 9)
+
+
+def _has_triton_mx_support() -> bool:
+    """Whether tl.dot_scaled has native MX instructions on this GPU."""
+    if torch.version.hip:
+        from ..mm_grouped import _rocm_gcn_arch
+
+        return _rocm_gcn_arch().startswith("gfx950")
+    return torch.cuda.get_device_capability() >= (10, 0)
 
 
 def triton_fused_flex_gemm_rejection(
@@ -199,10 +208,16 @@ def triton_fused_flex_gemm_rejection(
             f"{body_gemm_op} operands of dtype {dtype} and {mat2.get_dtype()} "
             "are not supported"
         )
-    if body_gemm_op is torch.ops.aten._scaled_mm_v2.default and not (
-        _has_triton_fp8_support()
-    ):
-        return "this GPU has no Triton FP8 GEMM support"
+    if body_gemm_op is torch.ops.aten._scaled_mm_v2.default:
+        from .triton_epilogue import is_mx_scaled_mm
+
+        if is_mx_scaled_mm(body_gemm_op, graph_module):
+            if not _has_triton_mx_support():
+                return "this GPU has no Triton MX (tl.dot_scaled) GEMM support"
+        elif dtype is torch.float4_e2m1fn_x2:
+            return "float4_e2m1fn_x2 scaled_mm needs BlockWise1x32 MX scales"
+        elif not _has_triton_fp8_support():
+            return "this GPU has no Triton FP8 GEMM support"
     from torch._inductor.virtualized import V
 
     if any(
@@ -1398,12 +1413,19 @@ def flex_gemm_lowering(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         return process_subgraph_nodes(subgraph.graph_module, list(args))
     from torch._inductor.virtualized import V
 
-    from .triton_epilogue import lower_triton_grouped_epilogue, needs_grouped_epilogue
+    from .triton_epilogue import (
+        is_mx_scaled_mm,
+        lower_triton_grouped_epilogue,
+        needs_grouped_epilogue,
+    )
 
-    if needs_grouped_epilogue(body_gemm_op, subgraph.graph_module):
+    if needs_grouped_epilogue(body_gemm_op, subgraph.graph_module) or (
+        is_mx_scaled_mm(body_gemm_op, subgraph.graph_module)
+    ):
         # Template epilogue fusion takes same-shape pointwise epilogues only;
         # reductions over groups of the tile and output contraction or
-        # expansion need the grouped-epilogue template.
+        # expansion need the grouped-epilogue template, as does MX scaled_mm,
+        # whose tl.dot_scaled mainloop only that template has.
         lowered = lower_triton_grouped_epilogue(
             body_gemm_op, subgraph, args, autotune=autotune
         )

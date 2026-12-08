@@ -514,6 +514,7 @@ class FlexGemmGroupedEpilogue:
         bias: ir.IRNode | None = None,
         alpha: float = 1.0,
         beta: float = 1.0,
+        main_inputs: tuple[str, ...] = ("A", "B"),
     ) -> None:
         self.grouping = grouping
         self.acc_name = acc_name
@@ -526,6 +527,8 @@ class FlexGemmGroupedEpilogue:
         self.bias = bias
         self.alpha = alpha
         self.beta = beta
+        # Template names of the mainloop inputs, which precede the captures.
+        self.main_inputs = main_inputs
 
     def get_read_writes(self) -> _ExternalReads:
         return _ExternalReads([StarDep(name) for name in self.external_names])
@@ -1048,9 +1051,11 @@ class FlexGemmEpilogueTemplateKernel(TritonTemplateKernel):
         )
 
     def flex_gemm_def_kernel(self) -> str:
-        """def_kernel naming the epilogue inputs and aux outputs after A and B."""
-        extra = [f"EPI_IN{i}" for i in range(len(self.input_nodes) - 2)]
-        return self.def_kernel("A", "B", *extra)
+        """def_kernel naming the epilogue inputs and aux outputs after the
+        mainloop inputs."""
+        main_inputs = self.grouped_epilogue().main_inputs
+        extra = [f"EPI_IN{i}" for i in range(len(self.input_nodes) - len(main_inputs))]
+        return self.def_kernel(*main_inputs, *extra)
 
     def flex_gemm_epilogue(self, acc: str, output: str) -> str:
         """Emit the grouped epilogue, leaving the main output tile in ``output``."""
@@ -1111,6 +1116,84 @@ def _template_source() -> str:
         '    {{flex_gemm_store_output("main_val")}}',
     )
 
+
+_MX_TEMPLATE_SOURCE = r"""
+{{flex_gemm_def_kernel()}}
+    M = {{size("A", 0)}}
+    N = {{size("B", 1)}}
+    K = {{size("A", 1)}} * FLEX_GEMM_MX_PACK
+    if M * N == 0:
+        return
+    stride_am = {{stride("A", 0)}}
+    stride_ak = {{stride("A", 1)}}
+    stride_bk = {{stride("B", 0)}}
+    stride_bn = {{stride("B", 1)}}
+    stride_sam = {{stride("SA", 0)}}
+    stride_sak = {{stride("SA", 1)}}
+    stride_sbn = {{stride("SB", 0)}}
+    stride_sbk = {{stride("SB", 1)}}
+
+    pid = tl.program_id(0).to(INDEX_DTYPE)
+    grid_m = (M + BLOCK_M - 1) // BLOCK_M
+    grid_n = (N + BLOCK_N - 1) // BLOCK_N
+    width = GROUP_M * grid_n
+    group_id = pid // width
+    group_size = min(grid_m - group_id * GROUP_M, GROUP_M)
+    pid_m = group_id * GROUP_M + (pid % group_size)
+    pid_n = (pid % width) // (group_size)
+    tl.assume(pid_m >= 0)
+    tl.assume(pid_n >= 0)
+
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(INDEX_DTYPE)
+    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(INDEX_DTYPE)
+    offs_a_m = rm % M
+    offs_b_n = rn % N
+    # Packed operand bytes and e8m0 scales of one BLOCK_K step.
+    offs_k = tl.arange(0, BLOCK_K // FLEX_GEMM_MX_PACK).to(INDEX_DTYPE)
+    offs_s = tl.arange(0, BLOCK_K // 32).to(INDEX_DTYPE)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+    for k_idx in range(0, tl.cdiv(K, BLOCK_K)):
+        a_k = k_idx * (BLOCK_K // FLEX_GEMM_MX_PACK) + offs_k
+        s_k = k_idx * (BLOCK_K // 32) + offs_s
+        a_ptrs = A + offs_a_m[:, None] * stride_am + a_k[None, :] * stride_ak
+        b_ptrs = B + a_k[:, None] * stride_bk + offs_b_n[None, :] * stride_bn
+        sa_ptrs = SA + offs_a_m[:, None] * stride_sam + s_k[None, :] * stride_sak
+        sb_ptrs = SB + offs_b_n[:, None] * stride_sbn + s_k[None, :] * stride_sbk
+        {% if EVEN_K %}
+        a = tl.load(a_ptrs)
+        b = tl.load(b_ptrs)
+        a_scale = tl.load(sa_ptrs)
+        b_scale = tl.load(sb_ptrs)
+        {% else %}
+        # Zero data past K contributes nothing whatever its scale.
+        k_mask = a_k < K // FLEX_GEMM_MX_PACK
+        s_mask = s_k < K // 32
+        a = tl.load(a_ptrs, mask=k_mask[None, :], other=0.0)
+        b = tl.load(b_ptrs, mask=k_mask[:, None], other=0.0)
+        a_scale = tl.load(sa_ptrs, mask=s_mask[None, :], other=0)
+        b_scale = tl.load(sb_ptrs, mask=s_mask[None, :], other=0)
+        {% endif %}
+        acc = tl.dot_scaled(
+            a, a_scale, FLEX_GEMM_MX_FORMAT, b, b_scale, FLEX_GEMM_MX_FORMAT, acc
+        )
+
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(INDEX_DTYPE)
+    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(INDEX_DTYPE)
+    idx_m = rm[:, None]
+    idx_n = rn[None, :]
+    mask = (idx_m < M) & (idx_n < N)
+
+    {{flex_gemm_epilogue("acc", "main_val") | indent_except_first(1)}}
+    {{flex_gemm_store_output("main_val")}}
+"""
+
+# MX (BlockWise1x32) scaled_mm with tl.dot_scaled, followed by the epilogue.
+flex_gemm_mx_epilogue_template = FlexGemmEpilogueTemplate(
+    name="flex_gemm_mx_epilogue",
+    grid=mm_grid,
+    source=_MX_TEMPLATE_SOURCE,
+)
 
 flex_gemm_grouped_epilogue_template = FlexGemmEpilogueTemplate(
     name="flex_gemm_grouped_epilogue",
@@ -1259,6 +1342,119 @@ def lower_triton_grouped_epilogue(
         return str(e)
 
 
+# tl.dot_scaled formats and elements per storage byte of MX operand dtypes.
+_MX_FORMATS = {
+    torch.float8_e4m3fn: ("e4m3", 1),
+    torch.float8_e5m2: ("e5m2", 1),
+    torch.float4_e2m1fn_x2: ("e2m1", 2),
+}
+MX_BLOCK = 32
+
+
+@dataclasses.dataclass(frozen=True)
+class _MxCall:
+    """An MX (BlockWise1x32, e8m0 scales) aten._scaled_mm_v2 call."""
+
+    format: str
+    pack: int
+    # (A, B, SA, SB) body placeholders, in template input order.
+    operands: tuple[torch.fx.Node, ...]
+    out_dtype: torch.dtype
+
+
+def mx_scaled_mm_call(gemm: torch.fx.Node) -> _MxCall | None:
+    """Resolve an unswizzled MX scaled_mm, which tl.dot_scaled computes."""
+    from torch.fx.operator_schemas import normalize_function
+
+    normalized = normalize_function(
+        torch.ops.aten._scaled_mm_v2.default,
+        gemm.args,
+        gemm.kwargs,
+        normalize_to_only_use_kwargs=True,
+    )
+    if normalized is None:
+        return None
+    call = normalized.kwargs
+    blockwise = [torch.nn.functional.ScalingType.BlockWise1x32.value]
+    scales = (*call["scale_a"], *call["scale_b"])
+    if (
+        list(call["recipe_a"]) != blockwise
+        or list(call["recipe_b"]) != blockwise
+        or any(call["swizzle_a"])
+        or any(call["swizzle_b"])
+        or len(scales) != 2
+        or call["bias"] is not None
+        or call["contraction_dim"]
+        or call["use_fast_accum"]
+    ):
+        return None
+    vals = [node.meta.get("val") for node in (call["input"], call["mat2"], *scales)]
+    if any(val is None for val in vals):
+        return None
+    a, b, scale_a, scale_b = vals
+    if (
+        a.dtype is not b.dtype
+        or a.dtype not in _MX_FORMATS
+        or scale_a.dtype is not torch.float8_e8m0fnu
+        or scale_b.dtype is not torch.float8_e8m0fnu
+    ):
+        return None
+    format_name, pack = _MX_FORMATS[a.dtype]
+    return _MxCall(
+        format_name,
+        pack,
+        (call["input"], call["mat2"], *scales),
+        call["out_dtype"] or torch.bfloat16,
+    )
+
+
+def is_mx_scaled_mm(body_gemm_op: Any, graph_module: torch.fx.GraphModule) -> bool:
+    if body_gemm_op is not torch.ops.aten._scaled_mm_v2.default:
+        return False
+    gemms = graph_module.graph.find_nodes(op="call_function", target=body_gemm_op)
+    return len(gemms) == 1 and mx_scaled_mm_call(gemms[0]) is not None
+
+
+# (BLOCK_M, BLOCK_N, BLOCK_K, num_warps); the first ones are tried without
+# autotuning.
+_MX_CONFIGS = (
+    (256, 256, 128, 8),
+    (128, 128, 128, 4),
+    (64, 64, 128, 4),
+    (128, 256, 128, 8),
+    (256, 128, 128, 8),
+    (128, 128, 256, 4),
+    (128, 64, 128, 4),
+    (64, 128, 128, 4),
+)
+_MX_DEFAULT_CONFIGS = 3
+
+
+def _mx_configs(
+    k: sympy.Expr, grouping: _Grouping, autotune: bool
+) -> list[dict[str, Any]]:
+    sizevars = V.graph.sizevars
+    configs = []
+    for block_m, block_n, block_k, num_warps in (
+        _MX_CONFIGS if autotune else _MX_CONFIGS[:_MX_DEFAULT_CONFIGS]
+    ):
+        if (block_n if grouping.axis == 1 else block_m) % grouping.group:
+            continue
+        kwargs = {
+            "BLOCK_M": block_m,
+            "BLOCK_N": block_n,
+            "BLOCK_K": block_k,
+            "GROUP_M": 8,
+            "EVEN_K": sizevars.statically_known_multiple_of(k, block_k),
+            "num_stages": 2,
+            "num_warps": num_warps,
+        }
+        if torch.version.hip:
+            kwargs["matrix_instr_nonkdim"] = 16
+        configs.append(kwargs)
+    return configs
+
+
 def _lower(
     body_gemm_op: Any, subgraph: Any, args: Sequence[Any], *, autotune: bool
 ) -> Any:
@@ -1268,8 +1464,14 @@ def _lower(
     from .lowering import flex_gemm_autotune_view_input
 
     aten = torch.ops.aten
-    if body_gemm_op not in (aten.mm.default, aten.addmm.default):
-        raise _reject(f"grouped epilogues support mm and addmm, not {body_gemm_op}")
+    if body_gemm_op not in (
+        aten.mm.default,
+        aten.addmm.default,
+        aten._scaled_mm_v2.default,
+    ):
+        raise _reject(
+            f"grouped epilogues support mm, addmm and MX scaled_mm, not {body_gemm_op}"
+        )
     gm = _copy_graph_module(subgraph.graph_module)
     placeholders = gm.graph.find_nodes(op="placeholder")
     placeholder_args = dict(zip(placeholders, args, strict=True))
@@ -1277,23 +1479,50 @@ def _lower(
     if len(gemm_nodes) != 1:
         raise _reject("the epilogue body must contain exactly one GEMM")
     gemm = gemm_nodes[0]
-    if any(arg not in placeholder_args for arg in gemm.args):
-        raise _reject("GEMM operands must be FlexGEMM inputs")
     if any(node.op == "get_attr" for node in gm.graph.nodes):
         raise _reject("epilogue constants are not supported")
     bias_node = None
     alpha = beta = 1.0
-    if body_gemm_op is aten.addmm.default:
+    mx = None
+    if body_gemm_op is aten._scaled_mm_v2.default:
+        mx = mx_scaled_mm_call(gemm)
+        if mx is None:
+            raise _reject("grouped epilogues support only unswizzled MX scaled_mm")
+        operands = list(mx.operands)
+    elif body_gemm_op is aten.addmm.default:
         bias_node, *operands = gemm.args
         alpha = gemm.kwargs.get("alpha", 1.0)
         beta = gemm.kwargs.get("beta", 1.0)
     else:
-        operands = gemm.args
-    mat1, mat2 = realize_inputs(*(placeholder_args[arg] for arg in operands))
-    acc_dtype = mat1.get_dtype()
-    m, _ = mat1.get_size()
+        operands = list(gemm.args)
+    if any(arg not in placeholder_args for arg in (*operands, bias_node) if arg):
+        raise _reject("GEMM operands must be FlexGEMM inputs")
+    main_inputs = realize_inputs(*(placeholder_args[arg] for arg in operands))
+    mat1, mat2 = main_inputs[:2]
+    m, k = mat1.get_size()
     _, n = mat2.get_size()
     device = mat1.get_device_or_error()
+    sizevars = V.graph.sizevars
+    if mx is None:
+        acc_dtype = mat1.get_dtype()
+    else:
+        acc_dtype = mx.out_dtype
+        k = k * mx.pack
+        scale_cols = FloorDiv(k, MX_BLOCK)
+        # Shapes the eager op checks; dynamic sizes need guards to relate them.
+        if not (
+            sizevars.guard_or_false(sympy.Eq(mat2.get_size()[0] * mx.pack, k))
+            and sizevars.guard_or_false(sympy.Eq(Mod(k, MX_BLOCK), 0))
+            and all(
+                sizevars.guard_or_false(sympy.Eq(scale.get_size()[0], rows))
+                and sizevars.guard_or_false(sympy.Eq(scale.get_size()[1], scale_cols))
+                for scale, rows in zip(main_inputs[2:], (m, n))
+            )
+        ):
+            raise _reject(
+                "MX scaled_mm needs K divisible by 32 and [M, K / 32] and "
+                "[N, K / 32] e8m0 scales"
+            )
 
     prefix = f"flex_gemm_epi{next(_epilogue_counter)}"
     acc_name = f"{prefix}_acc"
@@ -1367,7 +1596,7 @@ def _lower(
         groupings.add((1, main.lanes))
         main.lanes = 1
     if not groupings:
-        if main.lanes == 1:
+        if main.lanes == 1 and mx is None:
             raise _reject(
                 "the epilogue neither reduces groups nor changes the output shape"
             )
@@ -1422,6 +1651,7 @@ def _lower(
             bias=bias,
             alpha=alpha,
             beta=beta,
+            main_inputs=("A", "B") if mx is None else ("A", "B", "SA", "SB"),
         )
         for out in outs:
             _choose_domain(epilogue, out, use_tile=use_tile)
@@ -1446,12 +1676,23 @@ def _lower(
         ir.convert_shape_to_inductor(main_meta.stride()),
     )
     aux_nodes = [target for _, target in aux_targets]
-    input_nodes = [mat1, mat2, *captures, *aux_nodes]
+    input_nodes = [*main_inputs, *captures, *aux_nodes]
+    if mx is None:
+        template = flex_gemm_grouped_epilogue_template
+        configs = _mm_configs(mat1, mat2, grouping, autotune)
+    else:
+        template = flex_gemm_mx_epilogue_template
+        configs = [
+            {
+                **kwargs,
+                "FLEX_GEMM_MX_FORMAT": repr(mx.format),
+                "FLEX_GEMM_MX_PACK": mx.pack,
+            }
+            for kwargs in _mx_configs(k, grouping, autotune)
+        ]
     choices: list[Any] = []
-    for kwargs, (use_tile, epilogue) in itertools.product(
-        _mm_configs(mat1, mat2, grouping, autotune), variants.items()
-    ):
-        error = flex_gemm_grouped_epilogue_template.maybe_append_choice(
+    for kwargs, (use_tile, epilogue) in itertools.product(configs, variants.items()):
+        error = template.maybe_append_choice(
             choices,
             input_nodes=input_nodes,
             layout=layout,
