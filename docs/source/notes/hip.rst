@@ -211,3 +211,13 @@ To enable CK in either scenario, simply pass 'ck' to those functions.
 In order to set the backend to CK, the user MUST have built with the correct environment variable. If not,
 PyTorch will print a warning and use the "default" backend. For GEMMs, this will route to hipblas and
 for SDPA it routes to aotriton.
+
+2D grid sampling gradients
+--------------------------
+
+On ROCm, the bilinear and bicubic modes of 2D
+:func:`~torch.nn.functional.grid_sample` form and sum the FP16 and BF16
+grid-gradient contributions in FP32. The returned gradient has the grid's
+dtype. Compared with earlier releases, small channel contributions can
+accumulate more accurately and FP16 intermediates can exceed the FP16
+range before the final rounding. Extreme BF16 values can still overflow FP32.
