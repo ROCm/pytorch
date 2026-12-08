@@ -64,6 +64,22 @@ from torch.testing._internal.common_utils import (
 )
 
 
+def _has_triton_mx() -> bool:
+    return torch.cuda.is_available() and lowering._has_triton_mx_support()
+
+
+skipIfNoTritonMx = unittest.skipUnless(
+    _has_triton_mx(), "Triton MX needs gfx950 or SM100 for tl.dot_scaled"
+)
+MX_GEMM_KWARGS = {
+    "scale_recipe_a": F.ScalingType.BlockWise1x32,
+    "scale_recipe_b": F.ScalingType.BlockWise1x32,
+    "swizzle_a": F.SwizzleType.NO_SWIZZLE,
+    "swizzle_b": F.SwizzleType.NO_SWIZZLE,
+    "output_dtype": torch.bfloat16,
+}
+
+
 def mx_e8m0_scale(
     amax: torch.Tensor,
     max_value: float = 448.0,
@@ -12528,6 +12544,128 @@ class TestFlexGemmTritonFusedEpilogueDevice(TestCase):
             fn, a, b, scale_a, scale_b, row, atol=5e-2, rtol=5e-2
         )
         self.assertSingleFusedTemplate(code)
+
+    @staticmethod
+    def mxOperands(m, n, k, dtype, exact=False):
+        """Unswizzled MX operands: A [m, k], column-major B [k, n], e8m0 scales."""
+        if dtype is torch.float4_e2m1fn_x2:
+            a, b = (
+                torch.randint(0, 256, (rows, k // 2), device="cuda", dtype=torch.uint8)
+                for rows in (m, n)
+            )
+            a, b = a.view(dtype), b.view(dtype).t()
+        else:
+            # Small integers with unit scales keep the GEMM exact.
+            low, high = (-2, 3) if exact else (-8, 9)
+            a, b = (
+                torch.randint(low, high, (rows, k), device="cuda").to(dtype)
+                for rows in (m, n)
+            )
+            b = b.t()
+        scale_a, scale_b = (
+            torch.randint(127 if exact else 122, 128, (rows, k // 32), device="cuda")
+            .to(torch.uint8)
+            .view(torch.float8_e8m0fnu)
+            for rows in (m, n)
+        )
+        return a, b, scale_a, scale_b
+
+    @staticmethod
+    def mxReference(a, b, scale_a, scale_b):
+        if a.dtype is torch.float4_e2m1fn_x2:
+            return F.scaled_mm(a, b, scale_a, scale_b=scale_b, **MX_GEMM_KWARGS)
+
+        def dequantize(x, scale):
+            blocks = x.float().view(x.shape[0], -1, 32) * scale.float()[..., None]
+            return blocks.view(x.shape)
+
+        return (dequantize(a, scale_a) @ dequantize(b.t(), scale_b).t()).to(
+            torch.bfloat16
+        )
+
+    def compileMx(self, epilogue_fn, operands, *extra, dynamic=False):
+        def fn(a, b, scale_a, scale_b, *extra):
+            return flex_gemm(
+                F.scaled_mm,
+                (a, b, scale_a, scale_b),
+                lambda acc: epilogue_fn(acc, *extra),
+                gemm_kwargs=MX_GEMM_KWARGS,
+            )
+
+        torch._dynamo.reset()
+        compiled = torch.compile(
+            fn, backend="inductor", fullgraph=True, dynamic=dynamic
+        )
+        actual, (code,) = run_and_get_code(compiled, *operands, *extra)
+        self.assertSingleFusedTemplate(code)
+        self.assertIn("tl.dot_scaled", code)
+        return actual, epilogue_fn(self.mxReference(*operands), *extra)
+
+    @skipIfNoTritonMx
+    @parametrize(
+        "dtype", (torch.float8_e4m3fn, torch.float8_e5m2, torch.float4_e2m1fn_x2)
+    )
+    def test_mx_scaled_mm(self, dtype):
+        m, n, k = 256, 384, 256
+        row = torch.randn(m, 1, device="cuda", dtype=torch.bfloat16)
+        actual, expected = self.compileMx(
+            lambda acc, row: F.gelu(acc) * row, self.mxOperands(m, n, k, dtype), row
+        )
+        torch.testing.assert_close(actual, expected, atol=5e-2, rtol=2e-2)
+
+    @skipIfNoTritonMx
+    def test_mx_scaled_mm_requantizes_output(self):
+        # An MXFP8 GEMM producing the next layer's MXFP8 activation and scales.
+        m, n, k = 256, 256, 128
+
+        def epilogue_fn(acc):
+            x = acc.float().view(m, -1, 32)
+            bits = (x.abs().amax(-1, keepdim=True) / 448.0).view(torch.int32)
+            exponent = (bits >> 23) & 0xFF
+            encoded = exponent + ((bits & 0x7FFFFF) != 0).to(torch.int32)
+            encoded = torch.clamp(encoded, min=1, max=254)
+            scale = (encoded << 23).view(torch.float32)
+            data = (x / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+            return (
+                data.view(m, n),
+                encoded.to(torch.uint8).view(torch.float8_e8m0fnu).view(m, -1),
+            )
+
+        (data, scale), (expected_data, expected_scale) = self.compileMx(
+            epilogue_fn, self.mxOperands(m, n, k, torch.float8_e4m3fn, exact=True)
+        )
+        self.assertEqual(data.view(torch.uint8), expected_data.view(torch.uint8))
+        self.assertEqual(scale.view(torch.uint8), expected_scale.view(torch.uint8))
+
+    @skipIfNoTritonMx
+    def test_mx_scaled_mm_output_contraction(self):
+        m, n, k = 256, 512, 128
+
+        def epilogue_fn(acc):
+            gate, up = (acc.view(m, n // 2, 2).select(-1, i) for i in range(2))
+            return F.silu(gate) * up
+
+        actual, expected = self.compileMx(
+            epilogue_fn, self.mxOperands(m, n, k, torch.float8_e4m3fn)
+        )
+        torch.testing.assert_close(actual, expected, atol=5e-2, rtol=2e-2)
+
+    @skipIfNoTritonMx
+    def test_mx_scaled_mm_k_tail_and_unaligned_m(self):
+        # K = 96 is not a multiple of any BLOCK_K, so the K loop masks its tail.
+        operands = self.mxOperands(200, 192, 96, torch.float8_e4m3fn)
+        actual, expected = self.compileMx(lambda acc: acc * 2, operands)
+        torch.testing.assert_close(actual, expected, atol=5e-2, rtol=2e-2)
+
+    @skipIfNoTritonMx
+    @parametrize("dtype", (torch.float8_e4m3fn, torch.float4_e2m1fn_x2))
+    def test_mx_scaled_mm_dynamic_shapes(self, dtype):
+        for m, n, k in ((256, 512, 256), (512, 256, 512)):
+            operands = self.mxOperands(m, n, k, dtype)
+            actual, expected = self.compileMx(
+                lambda acc: acc.relu(), operands, dynamic=True
+            )
+            torch.testing.assert_close(actual, expected, atol=5e-2, rtol=2e-2)
 
     def test_scaled_mm_rejects_unsupported_recipes(self):
         a = torch.randn(64, 32, device="cuda").to(torch.float8_e4m3fn)
