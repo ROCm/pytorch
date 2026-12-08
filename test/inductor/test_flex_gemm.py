@@ -31,7 +31,7 @@ from torch._inductor.heuristics.template.flex_gemm import (
     flex_gemm_default_config,
     flex_gemm_search_space,
 )
-from torch._inductor.kernel.flex_gemm import lowering
+from torch._inductor.kernel.flex_gemm import lowering, triton_epilogue
 from torch._inductor.ops_handler import ReductionType
 from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
@@ -12337,6 +12337,24 @@ class TestFlexGemmTritonFusedEpilogueDevice(TestCase):
         self.assertIn(
             "grouped epilogue will not be fused", warn.call_args_list[0].args[1]
         )
+
+    @parametrize("dtype", (torch.bfloat16, torch.float32))
+    def test_grouped_epilogue_repacked_store(self, dtype):
+        m, n, k, group = 200, 192, 64, 32
+        a = torch.randn(m, k, device="cuda", dtype=dtype)
+        b = torch.randn(k, n, device="cuda", dtype=dtype)
+
+        def epilogue_fn(acc):
+            return acc.relu(), acc.float().view(m, -1, group).amax(-1)
+
+        with mock.patch.object(
+            triton_epilogue, "_repack_store_options", lambda main: [True]
+        ):
+            code = self.compileAndCompare(
+                lambda a, b: flex_gemm(torch.mm, (a, b), epilogue_fn), a, b
+            )
+        self.assertGroupedEpilogue(code)
+        self.assertIn("epi_repacked", code)
 
     @staticmethod
     def interleavedLanes(acc, group):

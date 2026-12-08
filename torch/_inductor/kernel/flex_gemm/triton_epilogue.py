@@ -1088,6 +1088,20 @@ class FlexGemmEpilogueTemplateKernel(TritonTemplateKernel):
             self.codegen_body()
             for line in stores:
                 self.body.writeline(line)
+            if self.meta.get("FLEX_GEMM_REPACK_STORE"):
+                # AMD's optimize-epilogue pass stores straight from the MFMA
+                # layout with 8-byte writes. This identity repack hides the
+                # layout conversion from it, so the tile is stored through
+                # LDS with 16-byte writes, which is often faster.
+                self.body.writelines(
+                    [
+                        f"epi_lo, epi_hi = tl.split(tl.reshape({main}, "
+                        "(BLOCK_M, BLOCK_N // 2, 2)))",
+                        "epi_repacked = tl.reshape(tl.join(epi_lo, epi_hi), "
+                        "(BLOCK_M, BLOCK_N))",
+                    ]
+                )
+                main = "epi_repacked"
             self.body.writeline(f"{output} = {main}")
             code = self.body.getvalue()
         self.cse.invalidate(OrderedSet())
@@ -1415,28 +1429,46 @@ def is_mx_scaled_mm(body_gemm_op: Any, graph_module: torch.fx.GraphModule) -> bo
     return len(gemms) == 1 and mx_scaled_mm_call(gemms[0]) is not None
 
 
-# (BLOCK_M, BLOCK_N, BLOCK_K, num_warps); the first ones are tried without
-# autotuning.
-_MX_CONFIGS = (
-    (256, 256, 128, 8),
-    (128, 128, 128, 4),
-    (64, 64, 128, 4),
-    (128, 256, 128, 8),
-    (256, 128, 128, 8),
-    (128, 128, 256, 4),
-    (128, 64, 128, 4),
-    (64, 128, 128, 4),
-)
-_MX_DEFAULT_CONFIGS = 3
+# (BLOCK_M, BLOCK_N, BLOCK_K, num_warps, GROUP_M) per elements per byte, from
+# a gfx950 sweep; the first ones are tried without autotuning. Four warps on
+# 256x256 tiles beat eight, and MXFP4 wants the deeper BLOCK_K.
+_MX_CONFIGS = {
+    1: (
+        (256, 256, 128, 4, 16),
+        (256, 256, 128, 8, 8),
+        (128, 128, 128, 4, 8),
+        (64, 64, 128, 4, 8),
+        (256, 256, 128, 8, 16),
+        (256, 128, 128, 8, 8),
+        (128, 256, 128, 8, 8),
+        (128, 128, 256, 4, 8),
+        (128, 64, 128, 4, 8),
+        (64, 128, 128, 4, 8),
+    ),
+    2: (
+        (256, 256, 256, 4, 8),
+        (256, 256, 128, 8, 8),
+        (128, 128, 256, 4, 8),
+        (64, 64, 128, 4, 8),
+        (256, 256, 256, 4, 16),
+        (256, 256, 128, 4, 16),
+        (256, 128, 256, 4, 8),
+        (128, 256, 256, 4, 8),
+        (128, 128, 128, 4, 8),
+        (128, 64, 128, 4, 8),
+        (64, 128, 128, 4, 8),
+    ),
+}
+_MX_DEFAULT_CONFIGS = 4
 
 
 def _mx_configs(
-    k: sympy.Expr, grouping: _Grouping, autotune: bool
+    k: sympy.Expr, pack: int, grouping: _Grouping, autotune: bool
 ) -> list[dict[str, Any]]:
     sizevars = V.graph.sizevars
     configs = []
-    for block_m, block_n, block_k, num_warps in (
-        _MX_CONFIGS if autotune else _MX_CONFIGS[:_MX_DEFAULT_CONFIGS]
+    for block_m, block_n, block_k, num_warps, group_m in (
+        _MX_CONFIGS[pack] if autotune else _MX_CONFIGS[pack][:_MX_DEFAULT_CONFIGS]
     ):
         if (block_n if grouping.axis == 1 else block_m) % grouping.group:
             continue
@@ -1444,7 +1476,7 @@ def _mx_configs(
             "BLOCK_M": block_m,
             "BLOCK_N": block_n,
             "BLOCK_K": block_k,
-            "GROUP_M": 8,
+            "GROUP_M": group_m,
             "EVEN_K": sizevars.statically_known_multiple_of(k, block_k),
             "num_stages": 2,
             "num_warps": num_warps,
@@ -1453,6 +1485,14 @@ def _mx_configs(
             kwargs["matrix_instr_nonkdim"] = 16
         configs.append(kwargs)
     return configs
+
+
+def _repack_store_options(main: _Output) -> list[bool]:
+    """FLEX_GEMM_REPACK_STORE values to autotune; whether repacking the main
+    tile pays off depends on the tile and epilogue."""
+    if torch.version.hip and main.lanes == 1 and main.domain != "reduced":
+        return [False, True]
+    return [False]
 
 
 def _lower(
@@ -1688,10 +1728,12 @@ def _lower(
                 "FLEX_GEMM_MX_FORMAT": repr(mx.format),
                 "FLEX_GEMM_MX_PACK": mx.pack,
             }
-            for kwargs in _mx_configs(k, grouping, autotune)
+            for kwargs in _mx_configs(k, mx.pack, grouping, autotune)
         ]
     choices: list[Any] = []
-    for kwargs, (use_tile, epilogue) in itertools.product(configs, variants.items()):
+    for kwargs, (use_tile, epilogue), repack in itertools.product(
+        configs, variants.items(), _repack_store_options(main)
+    ):
         error = template.maybe_append_choice(
             choices,
             input_nodes=input_nodes,
@@ -1701,6 +1743,7 @@ def _lower(
             call_sizes=[m, n],
             FLEX_GEMM_GROUP=group,
             FLEX_GEMM_TILE_OUTPUTS=use_tile,
+            FLEX_GEMM_REPACK_STORE=repack,
             **kwargs,
         )
         if error is not None:
