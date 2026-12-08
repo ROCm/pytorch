@@ -4997,6 +4997,13 @@ class NativeCachingAllocator : public CUDAAllocator {
     return device_allocator[block->device]->getBaseAllocation(block, outSize);
   }
 
+  bool mappedBySelf(const void* ptr) {
+    Block* block = get_allocated_block(ptr);
+    return block != nullptr &&
+        !(block->pool->owner_PrivatePool &&
+          block->pool->owner_PrivatePool->allocator());
+  }
+
   ShareableHandle shareIpcHandle(void* ptr) override {
     Block* block = get_allocated_block(ptr);
     if (!block) {
@@ -5481,6 +5488,10 @@ void local_raw_delete(void* ptr) {
 }
 
 } // namespace Native
+
+bool isMappedByNativeAllocator(const void* ptr) {
+  return Native::allocator.mappedBySelf(ptr);
+}
 
 namespace CudaMallocAsync {
 // If this is put in its own header file, it gets incorrectly renamed in HIPify.
