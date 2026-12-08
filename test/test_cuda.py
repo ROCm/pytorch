@@ -359,6 +359,9 @@ class TestAmdSmiImport(TestCase):
                     timeout=90,
                 )
 
+    @unittest.skipIf(
+        IS_WINDOWS, "_run_amdsmi_import reads /proc/self/maps, which only exists on Linux"
+    )
     def test_amdsmi_versioned_library_path_is_preserved(self):
         proc = self._run_amdsmi_import(
             """\
@@ -374,6 +377,9 @@ ctypes.CDLL(os.environ["AMDSMI_TEST_LIBRARY"])
         self.assertEqual(proc.stdout.splitlines()[:2], ["False", "OSError"])
         self.assertIn("libamd_smi.so.27", proc.stdout)
 
+    @unittest.skipIf(
+        IS_WINDOWS, "_run_amdsmi_import reads /proc/self/maps, which only exists on Linux"
+    )
     def test_amdsmi_explicit_unversioned_path_is_redirected(self):
         proc = self._run_amdsmi_import(
             """\
@@ -392,6 +398,9 @@ if os.fspath(library._name) == os.environ["AMDSMI_TEST_LIBRARY"]:
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout.splitlines()[:2], ["True", "NoneType"])
 
+    @unittest.skipIf(
+        IS_WINDOWS, "_run_amdsmi_import reads /proc/self/maps, which only exists on Linux"
+    )
     def test_amdsmi_bare_unversioned_path_uses_loader_first(self):
         proc = self._run_amdsmi_import(
             """\
@@ -12170,6 +12179,11 @@ for args in ((a, b), (a, b, False)):
         self.assertTrue(len(segments) > 0, "expected more than one segment")
 
     @serialTest()
+    @unittest.skipIf(
+        TEST_WITH_ROCM and IS_WINDOWS,
+        "C++ extensions that include ATen HIP headers fail to build on Windows ROCm "
+        "(MSVC cannot compile the HIP headers); see https://github.com/ROCm/TheRock/issues/8217",
+    )
     def test_mempool_empty_cache_inactive(self):
         torch.cuda.empty_cache()
         allocator, dummy_allocator = self.get_dummy_allocator(check_vars=True)
@@ -12202,6 +12216,11 @@ for args in ((a, b), (a, b, False)):
         called_dummy_alloc.value = 0
 
     @serialTest()
+    @unittest.skipIf(
+        TEST_WITH_ROCM and IS_WINDOWS,
+        "C++ extensions that include ATen HIP headers fail to build on Windows ROCm "
+        "(MSVC cannot compile the HIP headers); see https://github.com/ROCm/TheRock/issues/8217",
+    )
     def test_mempool_with_allocator(self):
         pool = torch.cuda.MemPool()
 
@@ -12392,6 +12411,11 @@ for args in ((a, b), (a, b, False)):
 
     @unittest.skipIf(TEST_CUDAMALLOCASYNC, "requires the native caching allocator")
     @serialTest()
+    @unittest.skipIf(
+        TEST_WITH_ROCM and IS_WINDOWS,
+        "C++ extensions that include ATen HIP headers fail to build on Windows ROCm "
+        "(MSVC cannot compile the HIP headers); see https://github.com/ROCm/TheRock/issues/8217",
+    )
     def test_custom_mempool_free_exception_does_not_fail_malloc(self):
         allocator = self.get_throwing_free_allocator()
         mb = 1024 * 1024
@@ -12424,6 +12448,11 @@ for args in ((a, b), (a, b, False)):
 
     @unittest.skipIf(TEST_CUDAMALLOCASYNC, "requires the native caching allocator")
     @serialTest()
+    @unittest.skipIf(
+        TEST_WITH_ROCM and IS_WINDOWS,
+        "C++ extensions that include ATen HIP headers fail to build on Windows ROCm "
+        "(MSVC cannot compile the HIP headers); see https://github.com/ROCm/TheRock/issues/8217",
+    )
     def test_custom_mempool_free_exception_propagates_from_empty_cache(self):
         allocator = self.get_throwing_free_allocator()
 
@@ -13214,6 +13243,11 @@ print(json.dumps({"allocs": len(alloc_calls), "frees": len(free_calls)}))
         self.assertEqual(result["frees"], result["allocs"])
 
     @serialTest()
+    @unittest.skipIf(
+        TEST_WITH_ROCM and IS_WINDOWS,
+        "C++ extensions that include ATen HIP headers fail to build on Windows ROCm "
+        "(MSVC cannot compile the HIP headers); see https://github.com/ROCm/TheRock/issues/8217",
+    )
     def test_tensor_delete_after_allocator_delete(self):
         allocator, dummy_allocator = self.get_dummy_allocator(check_vars=True)
         pool = torch.cuda.MemPool(allocator.allocator())
@@ -13250,6 +13284,11 @@ print(json.dumps({"allocs": len(alloc_calls), "frees": len(free_calls)}))
         called_dummy_alloc.value = 0
 
     @serialTest()
+    @unittest.skipIf(
+        TEST_WITH_ROCM and IS_WINDOWS,
+        "C++ extensions that include ATen HIP headers fail to build on Windows ROCm "
+        "(MSVC cannot compile the HIP headers); see https://github.com/ROCm/TheRock/issues/8217",
+    )
     def test_mempool_limited_memory_with_allocator(self):
         allocator, _ = self.get_dummy_allocator(check_vars=False)
         pool_do_not_use = torch.cuda.MemPool(allocator.allocator())
@@ -13455,6 +13494,11 @@ print(json.dumps({"allocs": len(alloc_calls), "frees": len(free_calls)}))
 
     @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/176145")
     @serialTest()
+    @unittest.skipIf(
+        TEST_WITH_ROCM and IS_WINDOWS,
+        "C++ extensions that include ATen HIP headers fail to build on Windows ROCm "
+        "(MSVC cannot compile the HIP headers); see https://github.com/ROCm/TheRock/issues/8217",
+    )
     def test_deleted_mempool_not_used_on_oom(self):
         """
         Test that a deleted mempool with use_on_oom=True is properly removed from use_on_oom_pools.
