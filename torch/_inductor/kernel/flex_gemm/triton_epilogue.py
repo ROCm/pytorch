@@ -1521,6 +1521,12 @@ class EpiloguePlan:
     main_layout: ir.Layout
     grouping: _Grouping
     graph_outputs: Any
+    # Batches of a bmm or baddbmm, folded into the rows: m is B * M, and the
+    # outputs are planned on [B * M, ...] and returned in their output_sizes.
+    batch: sympy.Expr | None = None
+    output_sizes: list[Sequence[sympy.Expr]] | None = None
+    # A varlen-M grouped_mm, whose main inputs end with its offs.
+    grouped: bool = False
 
     def epilogue(self, outputs: list[_Output]) -> FlexGemmGroupedEpilogue:
         return FlexGemmGroupedEpilogue(
@@ -1551,6 +1557,13 @@ class EpiloguePlan:
 
     def results(self, main: Any, aux_targets: list[tuple[Any, ir.IRNode]]) -> Any:
         results = [main, *(aux for aux, _ in aux_targets)]
+        if self.output_sizes is not None:
+            from ...lowering import view
+
+            results = [
+                view(result, list(size))
+                for result, size in zip(results, self.output_sizes, strict=True)
+            ]
         if isinstance(self.graph_outputs, (list, tuple)):
             return type(self.graph_outputs)(results)
         return results[0]
@@ -1562,21 +1575,32 @@ def analyze_epilogue(
     args: Sequence[Any],
     *,
     allow_pointwise: bool = False,
+    allow_batched: bool = False,
+    allow_grouped: bool = False,
 ) -> EpiloguePlan:
     """Lower the epilogue on its own and plan its outputs.
 
     Plain pointwise epilogues are rejected unless ``allow_pointwise``, since
-    template epilogue fusion handles those. Raises FlexGemmEpilogueUnsupported
-    without changing the graph if the epilogue cannot be fused.
+    template epilogue fusion handles those. With ``allow_batched``, bmm and
+    baddbmm epilogues are planned on the [B * M, N] GEMM output, their batch
+    folded into the rows (see ``_fold_batch``). With ``allow_grouped``,
+    grouped_mm epilogues are planned with ``offs`` the last of the main
+    inputs: varlen-M on its [M, N] output, varlen-K as a batch of its groups'
+    [M, N] outputs. Raises
+    FlexGemmEpilogueUnsupported without changing the graph if the epilogue
+    cannot be fused.
     """
     from ...lowering import expand
     from ...select_algorithm import realize_inputs
 
     aten = torch.ops.aten
+    batched_ops = (aten.bmm.default, aten.baddbmm.default)
     if body_gemm_op not in (
         aten.mm.default,
         aten.addmm.default,
         aten._scaled_mm_v2.default,
+        *(batched_ops if allow_batched else ()),
+        *((aten._grouped_mm.default,) if allow_grouped else ()),
     ):
         raise _reject(
             f"grouped epilogues support mm, addmm and MX scaled_mm, not {body_gemm_op}"
@@ -1598,18 +1622,35 @@ def analyze_epilogue(
         if mx is None:
             raise _reject("grouped epilogues support only unswizzled MX scaled_mm")
         operands = list(mx.operands)
-    elif body_gemm_op is aten.addmm.default:
+    elif body_gemm_op in (aten.addmm.default, aten.baddbmm.default):
         bias_node, *operands = gemm.args
         alpha = gemm.kwargs.get("alpha", 1.0)
         beta = gemm.kwargs.get("beta", 1.0)
+    elif body_gemm_op is aten._grouped_mm.default:
+        operands = _grouped_mm_operands(gemm)
     else:
         operands = list(gemm.args)
     if any(arg not in placeholder_args for arg in (*operands, bias_node) if arg):
         raise _reject("GEMM operands must be FlexGEMM inputs")
     main_inputs = realize_inputs(*(placeholder_args[arg] for arg in operands))
     mat1, mat2 = main_inputs[:2]
-    m, k = mat1.get_size()
-    _, n = mat2.get_size()
+    batch = batch_rows = None
+    grouped = body_gemm_op is aten._grouped_mm.default
+    if body_gemm_op in batched_ops:
+        batch, batch_rows, k = mat1.get_size()
+        n = mat2.get_size()[2]
+        m = batch * batch_rows
+    elif grouped and len(mat2.get_size()) == 2:
+        batch_rows, k = mat1.get_size()
+        n = mat2.get_size()[1]
+        batch = main_inputs[2].get_size()[0]
+        m = batch * batch_rows
+    elif grouped:
+        m, k = mat1.get_size()
+        n = mat2.get_size()[2]
+    else:
+        m, k = mat1.get_size()
+        _, n = mat2.get_size()
     device = mat1.get_device_or_error()
     sizevars = V.graph.sizevars
     if mx is None:
@@ -1640,7 +1681,12 @@ def analyze_epilogue(
     acc = TensorBox.create(acc_buffer)
     with gm.graph.inserting_before(placeholders[0]):
         acc_node = gm.graph.placeholder(acc_name)
-    gemm.replace_all_uses_with(acc_node)
+    if batch is not None:
+        # The batches of bmm and baddbmm, or the groups of a varlen-K grouped_mm.
+        bias_node = _unfold_batched_gemm(gm, gemm, acc_node, bias_node, alpha, beta)
+        alpha = beta = 1.0
+    else:
+        gemm.replace_all_uses_with(acc_node)
     gm.graph.erase_node(gemm)
     gm.recompile()
 
@@ -1688,6 +1734,8 @@ def analyze_epilogue(
         ):
             raise _reject(f"the epilogue creates a {type(buffer).__name__}")
         buffer.freeze_layout()
+        if batch is not None:
+            _fold_batch(buffer, batch, batch_rows)
     reductions = [
         buffer.data
         for buffer in lowering.local_buffers.values()
@@ -1734,6 +1782,7 @@ def analyze_epilogue(
 
     planned = [main]
     aux_layouts = []
+    output_sizes = []
     for node, fx_node in zip(output_nodes[1:], out_fx[1:], strict=True):
         meta = fx_node.meta["val"]
         layout = ir.FixedLayout(
@@ -1742,14 +1791,25 @@ def analyze_epilogue(
             ir.convert_shape_to_inductor(meta.shape),
             ir.convert_shape_to_inductor(meta.stride()),
         )
+        output_sizes.append(layout.size)
+        if batch is not None:
+            layout = _fold_batch_layout(layout, batch, batch_rows)
         planned.append(_Output(node, "reduced", layout=layout))
         aux_layouts.append(layout)
     main_meta = out_fx[0].meta["val"]
+    main_stride = ir.convert_shape_to_inductor(main_meta.stride())
+    main_sizes = ir.convert_shape_to_inductor(main_meta.shape)
+    if batch is not None:
+        main_stride = _fold_batch_layout(
+            ir.FixedLayout(device, main_meta.dtype, main_sizes, main_stride),
+            batch,
+            batch_rows,
+        ).stride
     main_layout = ir.FixedLayout(
         device,
         main_meta.dtype,
         list(main.node.get_size()),
-        ir.convert_shape_to_inductor(main_meta.stride()),
+        main_stride,
     )
     return EpiloguePlan(
         main_inputs=list(main_inputs),
@@ -1772,7 +1832,145 @@ def analyze_epilogue(
         main_layout=main_layout,
         grouping=grouping,
         graph_outputs=outputs,
+        batch=batch,
+        output_sizes=[main_sizes, *output_sizes] if batch is not None else None,
+        grouped=grouped,
     )
+
+
+def _grouped_mm_operands(gemm: torch.fx.Node) -> list[Any]:
+    """(input, mat2, offs) of a grouped_mm: varlen-M, [M, K] rows in groups
+    ending at ``offs``, each multiplied by its [K, N] of [groups, K, N]; or
+    varlen-K, [M, K] by [K, N] with K in groups, into [groups, M, N]."""
+    from torch.fx.operator_schemas import normalize_function
+
+    normalized = normalize_function(
+        torch.ops.aten._grouped_mm.default,
+        gemm.args,
+        gemm.kwargs,
+        normalize_to_only_use_kwargs=True,
+    )
+    if normalized is None:
+        raise _reject("aten._grouped_mm arguments must bind to its schema")
+    call = normalized.kwargs
+    if (
+        call["offs"] is None
+        or call["bias"] is not None
+        or call["out_dtype"] is not None
+    ):
+        raise _reject("grouped_mm epilogues need offs and no bias or out_dtype")
+    a, b = (call[name].meta["val"] for name in ("input", "mat2"))
+    if a.ndim != 2 or b.ndim not in (2, 3):
+        raise _reject(
+            "grouped_mm epilogues take a [M, K] input and [groups, K, N] or [K, N] mat2"
+        )
+    return [call["input"], call["mat2"], call["offs"]]
+
+
+def _unfold_batched_gemm(
+    gm: torch.fx.GraphModule,
+    gemm: torch.fx.Node,
+    acc_node: torch.fx.Node,
+    bias_node: torch.fx.Node | None,
+    alpha: float,
+    beta: float,
+) -> None:
+    """Replace a bmm or baddbmm with the [B * M, N] GEMM output viewed as
+    [B, M, N], baddbmm's terms applied in the epilogue, and fold the batch of
+    the epilogue's [B, R, ...] outputs into their rows, as [B * R, ...]. Returns no bias for the kernel."""
+    aten = torch.ops.aten
+    graph = gm.graph
+    batch, rows, cols = gemm.meta["val"].shape
+    with graph.inserting_before(gemm):
+        shape = graph.materialize_symints([batch, rows, cols])
+        value = graph.call_function(aten.view.default, (acc_node, shape))
+        if alpha != 1:
+            value = graph.call_function(aten.mul.Tensor, (value, alpha))
+        if bias_node is not None and beta != 0:
+            bias = bias_node
+            if beta != 1:
+                bias = graph.call_function(aten.mul.Tensor, (bias, beta))
+            value = graph.call_function(aten.add.Tensor, (value, bias))
+    gemm.replace_all_uses_with(value)
+    (out_node,) = graph.find_nodes(op="output")
+    outputs = out_node.args[0]
+    single = not isinstance(outputs, (list, tuple))
+    folded = []
+    for output in [outputs] if single else outputs:
+        shape = output.meta["val"].shape if "val" in output.meta else None
+        if shape is None or len(shape) < 2 or shape[0] != batch:
+            raise _reject("batched epilogue outputs must be [B, ...] of 2 or more dims")
+        with graph.inserting_before(out_node):
+            folded_shape = graph.materialize_symints([batch * shape[1], *shape[2:]])
+            folded.append(
+                graph.call_function(aten.reshape.default, (output, folded_shape))
+            )
+    out_node.args = (folded[0] if single else type(outputs)(folded),)
+    return None
+
+
+def _batch_rows(size: sympy.Expr, rows: Any) -> bool:
+    """Whether a batch's ``size`` rows are its M GEMM rows or groups of them."""
+    sizevars = V.graph.sizevars
+    if sizevars.statically_known_equals(size, rows):
+        return True
+    hint = sizevars.optimization_hint(size)
+    group = sizevars.optimization_hint(rows) // hint if hint > 0 else 0
+    return group > 1 and sizevars.statically_known_equals(size, FloorDiv(rows, group))
+
+
+def _fold_batch_layout(layout: ir.Layout, batch: Any, rows: Any) -> ir.FixedLayout:
+    """``layout`` of a [B, R, ...] tensor as [B * R, ...], where R is the M
+    rows of a batch or groups of them."""
+    sizevars = V.graph.sizevars
+    size, stride = list(layout.size), list(layout.stride)
+    if not (
+        len(size) >= 2
+        and sizevars.statically_known_equals(size[0], batch)
+        and _batch_rows(size[1], rows)
+        and (
+            sizevars.statically_known_equals(stride[0], size[1] * stride[1])
+            or sizevars.statically_known_equals(batch, 1)
+        )
+    ):
+        raise _reject(
+            "batched epilogue tensors must be [B, M, ...] with batches of whole rows"
+        )
+    return ir.FixedLayout(
+        layout.device,
+        layout.dtype,
+        [batch * size[1], *size[2:]],
+        stride[1:],
+        layout.offset,
+    )
+
+
+def _fold_batch(buffer: ir.ComputedBuffer, batch: Any, rows: Any) -> None:
+    """Compute a [B, R, ...] epilogue buffer, R the M rows of a batch or
+    groups of them, as [B * R, ...] in place: row r of the folded buffer is row
+    r % R of batch r // R. Loads it already made keep their flat indices,
+    which the folded layout shares."""
+    sizevars = V.graph.sizevars
+    data = buffer.data
+    ranges = list(data.ranges)
+    if len(ranges) < 2 or not (
+        sizevars.statically_known_equals(ranges[0], batch)
+        and _batch_rows(ranges[1], rows)
+    ):
+        return
+    inner_fn = data.inner_fn
+    inner = ranges[1]
+
+    def folded_fn(index: Sequence[sympy.Expr], *rest: Any) -> Any:
+        row, *cols = index
+        return inner_fn(
+            [FloorDiv(row, inner), ModularIndexing(row, 1, inner), *cols], *rest
+        )
+
+    buffer.data = dataclasses.replace(
+        data, ranges=[batch * inner, *ranges[2:]], inner_fn=folded_fn
+    )
+    buffer.layout = _fold_batch_layout(buffer.get_layout(), batch, rows)
 
 
 def _lower(
