@@ -18,6 +18,7 @@ from unittest import mock
 
 import torch
 import torch.nn.functional as F
+import torch.utils._pytree as pytree
 from torch._higher_order_ops import flex_gemm
 from torch._higher_order_ops.flex_gemm import (
     _SUPPORTED_FLEX_GEMM_OP_NAMES,
@@ -12703,6 +12704,337 @@ class TestFlexGemmTritonFusedEpilogueDevice(TestCase):
                         "scale_recipe_b": recipe_b,
                     },
                 )
+
+
+def _has_flydsl_gemm() -> bool:
+    if torch.version.hip is None or not torch.cuda.is_available():
+        return False
+    from torch._inductor.codegen.flydsl import flydsl_utils
+    from torch._inductor.codegen.flydsl.flydsl_scheduling import (
+        _get_flydsl_device_arch,
+    )
+
+    return (
+        flydsl_utils.runtime_available()
+        and _get_flydsl_device_arch(torch.cuda.current_device()) == "gfx950"
+    )
+
+
+def _mx_requantize(acc):
+    """Quantize to MXFP8: e4m3 data with an e8m0 scale per 32 columns."""
+    x = acc.float().view(acc.shape[0], -1, 32)
+    bits = (x.abs().amax(-1, keepdim=True) / 448.0).view(torch.int32)
+    encoded = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(torch.int32)
+    encoded = torch.clamp(encoded, min=1, max=254)
+    data = (x / (encoded << 23).view(torch.float32)).clamp(-448.0, 448.0)
+    return (
+        data.to(torch.float8_e4m3fn).view(acc.shape),
+        encoded.to(torch.uint8).view(torch.float8_e8m0fnu).squeeze(-1),
+    )
+
+
+FLYDSL = {"backend": "FLYDSL"}
+
+
+@unittest.skipUnless(_has_flydsl_gemm(), "requires the FlyDSL runtime on gfx950")
+@instantiate_parametrized_tests
+class TestFlexGemmFlyDSLFusedEpilogueDevice(TestCase):
+    """FLYDSL FlexGEMM lowers to one gfx950 FlyDSL GEMM kernel."""
+
+    def compile(self, fn, *args):
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+        actual, (code,) = run_and_get_code(compiled, *args)
+        return actual, code
+
+    def compileAndCompare(self, fn, *args, atol=3e-2, rtol=3e-2):
+        actual, code = self.compile(fn, *args)
+        self.assertSingleFusedTemplate(code)
+        expected = fn(*args)
+
+        def comparable(t):
+            # One-byte floats compare by their encodings.
+            if t.dtype.itemsize == 1 and t.dtype.is_floating_point:
+                return t.view(torch.uint8)
+            return t
+
+        torch.testing.assert_close(
+            pytree.tree_map(comparable, actual),
+            pytree.tree_map(comparable, expected),
+            atol=atol,
+            rtol=rtol,
+        )
+        return code
+
+    def assertSingleFusedTemplate(self, code):
+        kernels = re.findall(r"^\s*(\w+)\.run\(", code, re.MULTILINE)
+        self.assertEqual(len(kernels), 1, kernels)
+        self.assertTrue(kernels[0].startswith("flydsl_"), kernels)
+        self.assertNotIn("extern_kernels.", code)
+
+    def operands(self, m=512, n=384, k=256, dtype=torch.bfloat16):
+        return (
+            torch.randn(m, k, device="cuda", dtype=dtype),
+            torch.randn(k, n, device="cuda", dtype=dtype),
+        )
+
+    @parametrize("dtype", (torch.bfloat16, torch.float16))
+    @parametrize("transpose", ("", "a", "b", "ab"))
+    def test_mm_pointwise(self, dtype, transpose):
+        a, b = self.operands(dtype=dtype)
+        if "a" in transpose:
+            a = a.t().contiguous().t()
+        if "b" in transpose:
+            b = b.t().contiguous().t()
+        self.compileAndCompare(
+            lambda a, b: flex_gemm(torch.mm, (a, b), F.silu, kernel_options=FLYDSL),
+            a,
+            b,
+        )
+
+    def test_unaligned_shape(self):
+        a, b = self.operands(1000, 1032, 512)
+        self.compileAndCompare(
+            lambda a, b: flex_gemm(torch.mm, (a, b), torch.relu, kernel_options=FLYDSL),
+            a,
+            b,
+        )
+
+    @parametrize("op", ("tanh", "sinh", "atan", "erf"))
+    def test_transcendentals(self, op):
+        a, b = self.operands()
+        fn = getattr(torch, op)
+        self.compileAndCompare(
+            lambda a, b: flex_gemm(
+                torch.mm, (a, b), lambda acc: fn(acc * 0.1), kernel_options=FLYDSL
+            ),
+            a,
+            b,
+        )
+
+    def test_addmm_bias(self):
+        bias = torch.randn(384, device="cuda", dtype=torch.bfloat16)
+        a, b = self.operands()
+        self.compileAndCompare(
+            lambda bias, a, b: flex_gemm(
+                torch.addmm, (bias, a, b), F.gelu, kernel_options=FLYDSL
+            ),
+            bias,
+            a,
+            b,
+        )
+
+    def test_captures(self):
+        a, b = self.operands()
+        row = torch.randn(512, 1, device="cuda", dtype=torch.bfloat16)
+        col = torch.randn(384, device="cuda", dtype=torch.bfloat16)
+        tile = torch.randn(512, 384, device="cuda", dtype=torch.bfloat16)
+        mask = torch.rand(512, 384, device="cuda") > 0.5
+        self.compileAndCompare(
+            lambda a, b, row, col, tile, mask: flex_gemm(
+                torch.mm,
+                (a, b),
+                lambda acc: torch.where(mask, (acc * row + col) * 0.5 + tile, 0),
+                kernel_options=FLYDSL,
+            ),
+            a,
+            b,
+            row,
+            col,
+            tile,
+            mask,
+        )
+
+    def test_aux_outputs(self):
+        a, b = self.operands()
+        self.compileAndCompare(
+            lambda a, b: flex_gemm(
+                torch.mm,
+                (a, b),
+                lambda acc: (acc.relu(), acc.float(), acc > 0),
+                kernel_options=FLYDSL,
+            ),
+            a,
+            b,
+        )
+
+    @parametrize("group", (4, 8, 32, 128))
+    def test_group_reductions(self, group):
+        a, b = self.operands()
+        self.compileAndCompare(
+            lambda a, b: flex_gemm(
+                torch.mm,
+                (a, b),
+                lambda acc: (
+                    acc.relu(),
+                    acc.float().view(512, -1, group).sum(-1),
+                    acc.view(512, -1, group).abs().amax(-1),
+                ),
+                kernel_options=FLYDSL,
+            ),
+            a,
+            b,
+        )
+
+    @parametrize("shape", ("contraction", "expansion"))
+    def test_column_contraction_and_expansion(self, shape):
+        epilogues = {
+            "contraction": lambda acc: F.silu(acc[:, 0::2]) * acc[:, 1::2],
+            "expansion": lambda acc: torch.stack([acc, -acc], -1).view(512, -1),
+        }
+        a, b = self.operands()
+        self.compileAndCompare(
+            lambda a, b: flex_gemm(
+                torch.mm, (a, b), epilogues[shape], kernel_options=FLYDSL
+            ),
+            a,
+            b,
+        )
+
+    @parametrize("dtype", (torch.float8_e4m3fn, torch.float8_e5m2))
+    def test_fp8_outputs_and_captures(self, dtype):
+        a, b = self.operands()
+        scale = torch.randn(512, 384, device="cuda").to(dtype)
+        self.compileAndCompare(
+            lambda a, b, scale: flex_gemm(
+                torch.mm,
+                (a, b),
+                lambda acc: ((acc * scale.float()).to(dtype), acc.to(dtype)),
+                kernel_options=FLYDSL,
+            ),
+            a,
+            b,
+            scale,
+        )
+
+    def test_mx_requantize(self):
+        a, b = self.operands()
+        self.compileAndCompare(
+            lambda a, b: flex_gemm(
+                torch.mm, (a, b), _mx_requantize, kernel_options=FLYDSL
+            ),
+            a,
+            b,
+            atol=0,
+            rtol=0,
+        )
+
+    def test_fast_math(self):
+        a, b = self.operands()
+        _, code = self.compile(
+            lambda a, b: flex_gemm(
+                torch.mm,
+                (a, b),
+                F.gelu,
+                kernel_options={**FLYDSL, "fast_math": True},
+            ),
+            a,
+            b,
+        )
+        self.assertSingleFusedTemplate(code)
+        self.assertIn("fastmath", code)
+
+    def test_unsupported_epilogue_falls_back(self):
+        a, b = self.operands()
+        with self.assertLogs(lowering.log, level="WARNING") as logs:
+            actual, code = self.compile(
+                lambda a, b: flex_gemm(
+                    torch.mm,
+                    (a, b),
+                    lambda acc: (acc, acc.float().sum(-1)),
+                    kernel_options=FLYDSL,
+                ),
+                a,
+                b,
+            )
+        self.assertIn("will not be fused", "\n".join(logs.output))
+        self.assertNotIn("flydsl_", code)
+        expected = (a @ b, (a @ b).float().sum(-1))
+        torch.testing.assert_close(actual, expected, atol=0.5, rtol=3e-2)
+
+    def mxOperands(self, m, n, k, dtype):
+        if dtype is torch.float4_e2m1fn_x2:
+            a, b = (
+                torch.randint(0, 256, (rows, k // 2), device="cuda", dtype=torch.uint8)
+                for rows in (m, n)
+            )
+            a, b = a.view(dtype), b.view(dtype).t()
+        else:
+            a, b = (
+                torch.randint(-8, 9, (rows, k), device="cuda").to(dtype)
+                for rows in (m, n)
+            )
+            b = b.t()
+        scale_a, scale_b = (
+            torch.randint(122, 128, (rows, k // 32), device="cuda")
+            .to(torch.uint8)
+            .view(torch.float8_e8m0fnu)
+            for rows in (m, n)
+        )
+        return a, b, scale_a, scale_b
+
+    @staticmethod
+    def mxReference(a, b, scale_a, scale_b):
+        def dequantize(x, scale):
+            if x.dtype is torch.float4_e2m1fn_x2:
+                magnitudes = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device="cuda")
+                values = torch.cat((magnitudes, -magnitudes))
+                packed = x.view(torch.uint8).long()
+                x = torch.stack((values[packed & 15], values[packed >> 4]), -1)
+                x = x.view(packed.shape[0], -1)
+            blocks = x.float().view(x.shape[0], -1, 32) * scale.float()[..., None]
+            return blocks.view(x.shape)
+
+        return (dequantize(a, scale_a) @ dequantize(b.t(), scale_b).t()).to(
+            torch.bfloat16
+        )
+
+    @parametrize("dtype", (torch.float8_e4m3fn, torch.float4_e2m1fn_x2))
+    def test_mx_scaled_mm(self, dtype):
+        m, n, k = 256, 384, 256
+        operands = self.mxOperands(m, n, k, dtype)
+        row = torch.randn(m, 1, device="cuda", dtype=torch.bfloat16)
+
+        def epilogue(acc, row):
+            return F.gelu(acc) * row, _mx_requantize(acc)
+
+        actual, code = self.compile(
+            lambda a, b, scale_a, scale_b, row: flex_gemm(
+                F.scaled_mm,
+                (a, b, scale_a, scale_b),
+                lambda acc: epilogue(acc, row),
+                gemm_kwargs=MX_GEMM_KWARGS,
+                kernel_options=FLYDSL,
+            ),
+            *operands,
+            row,
+        )
+        self.assertSingleFusedTemplate(code)
+        (out, (data, scale)), (ref, (ref_data, ref_scale)) = (
+            actual,
+            epilogue(self.mxReference(*operands), row),
+        )
+        torch.testing.assert_close(out, ref, atol=5e-2, rtol=2e-2)
+        # The GEMM may round a bf16 output differently from the reference.
+        for got, want in ((data, ref_data), (scale, ref_scale)):
+            diff = (got.view(torch.uint8).int() - want.view(torch.uint8).int()).abs()
+            self.assertLess((diff > 1).float().mean().item(), 1e-3)
+
+    def test_scaled_mm_requires_mx(self):
+        a = torch.randn(64, 32, device="cuda").to(torch.float8_e4m3fn)
+        b = torch.randn(48, 32, device="cuda").to(torch.float8_e4m3fn).t()
+        scale = torch.tensor(1.0, device="cuda")
+        with self.assertRaisesRegex(NotImplementedError, "BlockWise1x32"):
+            flex_gemm(
+                F.scaled_mm,
+                (a, b, scale, scale),
+                torch.relu,
+                gemm_kwargs={
+                    "scale_recipe_a": F.ScalingType.TensorWise,
+                    "scale_recipe_b": F.ScalingType.TensorWise,
+                },
+                kernel_options=FLYDSL,
+            )
 
 
 if __name__ == "__main__":
