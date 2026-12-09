@@ -65,9 +65,10 @@ _FLY_TYPES = {
     torch.float32: "fx.Float32",
     torch.float16: "fx.Float16",
     torch.bfloat16: "fx.BFloat16",
-    torch.float8_e4m3fn: "fx.Float8E4M3FN",
-    torch.float8_e5m2: "fx.Float8E5M2",
-    torch.float8_e8m0fnu: "fx.Float8E8M0FNU",
+    # Held as their bytes; see _BYTE_FLOATS.
+    torch.float8_e4m3fn: "fx.Uint8",
+    torch.float8_e5m2: "fx.Uint8",
+    torch.float8_e8m0fnu: "fx.Uint8",
     torch.int64: "fx.Int64",
     torch.int32: "fx.Int32",
     torch.int16: "fx.Int16",
@@ -114,8 +115,49 @@ def _print_index(index: sympy.Expr) -> str:
     return PythonPrinter().doprint(index)
 
 
-def _is_fp8(dtype: torch.dtype) -> bool:
-    return dtype.is_floating_point and dtype.itemsize == 1
+# One-byte floats, which the epilogue holds as their bytes and converts with
+# the gfx950 OCP fp8 instructions; e8m0 only reinterprets bytes.
+_BYTE_FLOATS = {
+    torch.float8_e4m3fn: "e4m3",
+    torch.float8_e5m2: "e5m2",
+    torch.float8_e8m0fnu: None,
+}
+
+_BYTE_FLOAT_HELPERS = """\
+from flydsl._mlir.extras import types as _epi_T
+
+
+def _epi_ir(value):
+    return value.ir_value() if hasattr(value, "ir_value") else value
+
+
+def _epi_encode_e4m3(x):
+    # Saturate to the largest finite e4m3fn, as torch does; NaN stays NaN.
+    x = x.maximumf(fx.Float32(-448.0)).minimumf(fx.Float32(448.0))
+    word = fx.rocdl.cvt_pk_fp8_f32(_epi_T.i32(), x, x, fx.Int32(0), False)
+    return (fx.Int32(word) & fx.Int32(255)).to(fx.Uint8)
+
+
+def _epi_encode_e5m2(x):
+    word = fx.rocdl.cvt_pk_bf8_f32(
+        _epi_T.i32(), _epi_ir(x), _epi_ir(x), _epi_ir(fx.Int32(0)), False
+    )
+    return (fx.Int32(word) & fx.Int32(255)).to(fx.Uint8)
+
+
+def _epi_decode_e4m3(byte):
+    pair = fx.rocdl.cvt_pk_f32_fp8(
+        _epi_T.vector(2, _epi_T.f32()), byte.to(fx.Int32), False
+    )
+    return fx.Vector(pair)[0]
+
+
+def _epi_decode_e5m2(byte):
+    pair = fx.rocdl.cvt_pk_f32_bf8(
+        _epi_T.vector(2, _epi_T.f32()), _epi_ir(byte.to(fx.Int32)), False
+    )
+    return fx.Vector(pair)[0]
+"""
 
 
 def _fly_type(dtype: torch.dtype) -> str:
@@ -168,6 +210,9 @@ class _FlyCode:
         self.num_args = 0
         self.word_args: dict[int, int] = {}
         self.fast_math = False
+        self.byte_floats = False
+        # Decoded one-byte floats, by variable, and the bytes they decode.
+        self.encoded: dict[str, _Var] = {}
 
     def extern(self, symbol: str, arity: int, dtype: torch.dtype) -> str:
         """A module-level handle on a scalar function of the device library."""
@@ -243,6 +288,8 @@ class _FlyCode:
         ]
         code = IndentedBuffer()
         header = []
+        if self.byte_floats:
+            header.append(_BYTE_FLOAT_HELPERS)
         if self.vector_views:
             header.append("from flydsl.expr.typing import Vector as _EpiVector")
         if self.externs:
@@ -346,8 +393,8 @@ class _FlyOps(DefaultHandler):
         src_dtype: torch.dtype | None = None,
         use_compute_types: bool = True,
     ) -> _Var:
-        if _is_fp8(dtype) or _is_fp8(x.dtype):
-            raise _reject("fp8 conversions are not supported by FlyDSL epilogues yet")
+        if dtype in _BYTE_FLOATS or x.dtype in _BYTE_FLOATS:
+            return self.byte_float_cast(x, dtype, use_compute_types)
         compute = _compute_dtype(dtype)
         if use_compute_types and compute is not dtype:
             # Round to the narrow dtype, then compute in its wider type.
@@ -364,10 +411,52 @@ class _FlyOps(DefaultHandler):
             return self.emit(f"{x}.select({one}, {zero})", dtype)
         return self.emit(f"{x}.to({_fly_type(dtype)})", dtype)
 
+    def byte_float_cast(
+        self, x: _Var, dtype: torch.dtype, use_compute_types: bool
+    ) -> _Var:
+        """Convert to or from a one-byte float, which is held as its byte."""
+        if x.dtype == dtype:
+            return x
+        if x.dtype in _BYTE_FLOATS:
+            fmt = _BYTE_FLOATS[x.dtype]
+            if fmt is None:
+                raise _reject(f"{x.dtype} values can only be reinterpreted")
+            self.code.byte_floats = True
+            decoded = self.emit(f"_epi_decode_{fmt}({x})", torch.float32)
+            return self.to_dtype(decoded, dtype, use_compute_types=use_compute_types)
+        fmt = _BYTE_FLOATS[dtype]
+        if fmt is None:
+            raise _reject(f"{dtype} values can only be reinterpreted")
+        self.code.byte_floats = True
+        x = self.cast(x, torch.float32)
+        byte = self.emit(f"_epi_encode_{fmt}({x})", dtype)
+        if not use_compute_types:
+            return byte
+        decoded = self.emit(f"_epi_decode_{fmt}({byte})", torch.float32)
+        self.code.encoded[decoded.name] = byte
+        return decoded
+
+    def to_byte_float(self, x: _Var, dtype: torch.dtype) -> _Var:
+        """The byte of a value stored as a one-byte float."""
+        encoded = self.code.encoded.get(x.name)
+        if encoded is not None and encoded.dtype == dtype:
+            return encoded
+        return self.to_dtype(x, dtype, use_compute_types=False)
+
     def to_dtype_bitcast(
         self, x: _Var, dtype: torch.dtype, src_dtype: torch.dtype
     ) -> _Var:
-        x = self.cast(x, src_dtype)
+        # The bits of the value in src_dtype itself, not its compute type.
+        if src_dtype in _BYTE_FLOATS:
+            x = self.to_byte_float(x, src_dtype)
+        elif x.dtype != src_dtype:
+            x = self.to_dtype(x, src_dtype, use_compute_types=False)
+        if src_dtype in _BYTE_FLOATS or dtype in _BYTE_FLOATS:
+            # One-byte floats are held as their bytes.
+            if src_dtype.itemsize != 1 or dtype.itemsize != 1:
+                raise _reject(f"cannot reinterpret {src_dtype} as {dtype}")
+            fly = "fx.Int8" if dtype is torch.int8 else "fx.Uint8"
+            return self.emit(f"{x}.bitcast({fly})", dtype)
         return self.emit(f"{x}.bitcast({_fly_type(dtype)})", dtype)
 
     # Arithmetic.
@@ -497,6 +586,19 @@ class _FlyOps(DefaultHandler):
 
     def bitwise_xor(self, a: _Var, b: _Var) -> _Var:
         return self._bitwise(a, b, "^")
+
+    def bitwise_not(self, a: _Var) -> _Var:
+        if a.dtype is torch.bool:
+            return self.logical_not(a)
+        if a.dtype.is_floating_point:
+            raise _reject("bitwise ops on floats")
+        return self.emit(f"(~{a})", a.dtype)
+
+    def bitwise_left_shift(self, a: _Var, b: _Var) -> _Var:
+        return self._bitwise(a, b, "<<")
+
+    def bitwise_right_shift(self, a: _Var, b: _Var) -> _Var:
+        return self._bitwise(a, b, ">>")
 
     def bitwise_not(self, a: _Var) -> _Var:
         if a.dtype is torch.bool:
@@ -637,11 +739,17 @@ class _FlyEpilogueOps(_EpilogueOps):
         if not domain.within(index):
             raise _reject(f"capture {name} is indexed outside the {domain.name} tile")
         dtype = V.graph.get_dtype(name)
-        if _is_fp8(dtype):
-            raise _reject("fp8 captures are not supported by FlyDSL epilogues yet")
         compute = self.compute_dtype(dtype)
         printed = self.print_index(index)
         line = f"{self.code.buffer(self.arg_index[name])}[{printed}]"
+        hoist = "epi_row" not in printed
+        if dtype in _BYTE_FLOATS:
+            byte = self.code.emit(line, dtype, hoist=hoist)
+            return (
+                self.fly.cast(byte, compute)
+                if dtype is not torch.float8_e8m0fnu
+                else byte
+            )
         if dtype is torch.bool:
             line = f"({line} != fx.Uint8(0))"
         elif compute is not dtype:
@@ -796,7 +904,8 @@ class _FlyEpilogueOps(_EpilogueOps):
     ) -> None:
         """Store one lane of an output, through a tile fragment if it can."""
         dtype = layout.dtype
-        value = self.fly.cast(value, self.compute_dtype(dtype))
+        if value.dtype is not dtype:
+            value = self.fly.cast(value, self.compute_dtype(dtype))
         fragment = self.fragments.get(id(output))
         if fragment is not None:
             self.code.body_lines.append(
@@ -819,6 +928,9 @@ class _FlyEpilogueOps(_EpilogueOps):
         if dtype is torch.bool:
             fly = "fx.Uint8"
             stored = [f"{v}.select(fx.Uint8(1), fx.Uint8(0))" for _, v, _ in pending]
+        elif dtype in _BYTE_FLOATS:
+            fly = "fx.Uint8"
+            stored = [str(self.fly.to_byte_float(v, dtype)) for _, v, _ in pending]
         else:
             fly = _fly_type(dtype)
             stored = [f"{v}.to({fly})" for _, v, _ in pending]
@@ -1322,9 +1434,11 @@ def _lower(
                 (
                     tuple(int(s) for s in node.get_size()),
                     tuple(int(s) for s in node.get_stride()),
-                    # The kernel reads and writes bool tensors as bytes.
+                    # The kernel reads and writes bool and one-byte float
+                    # tensors as bytes.
                     "uint8"
                     if node.get_dtype() is torch.bool
+                    or node.get_dtype() in _BYTE_FLOATS
                     else str(node.get_dtype()).removeprefix("torch."),
                 )
                 for node in epilogue_inputs
