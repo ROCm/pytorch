@@ -1377,9 +1377,10 @@ def flex_gemm_lowering(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
     if body_gemm_op is torch.ops.aten._scaled_mm_v2.default and backend not in (
         "QUACK",
         "TRITON",
+        "FLYDSL",
     ):
         raise NotImplementedError(
-            "FlexGEMM F.scaled_mm requires backend='QUACK' or backend='TRITON'"
+            "FlexGEMM F.scaled_mm requires backend='QUACK', 'TRITON' or 'FLYDSL'"
         )
     if backend == "NVGEMM" and gemm_op in FLEX_GEMM_OP_SPECS:
         mat1 = args[FLEX_GEMM_OP_SPECS[gemm_op].mat1_index]
