@@ -80,9 +80,6 @@ class GemmGfx950Param:
     ldg_sb_iters: fx.Constexpr[int]
     scale_row_bytes: fx.Constexpr[int]
     scale_chunk_tiles: fx.Constexpr[int]
-    # Tag of a registered GemmEpilogue that replaces the plain output store;
-    # empty for the plain store.
-    epilogue: fx.Constexpr[str]
 
 
 @dataclass(slots=True, kw_only=True, eq=False)
@@ -134,7 +131,6 @@ def make_gemm_gfx950_param(
     *,
     out_dtype_id: int | None = None,
     num_xccs: int = 8,  # full MI355X; Inductor passes the device's count
-    epilogue: str = "",
 ) -> GemmGfx950Param:
     # Keep the kernel implementation's internal block terminology unchanged.
     block_m, block_n, block_k = tile_m, tile_n, tile_k
@@ -372,7 +368,6 @@ def make_gemm_gfx950_param(
         ldg_sb_iters=ldg_sb_iters,
         scale_row_bytes=scale_row_bytes,
         scale_chunk_tiles=scale_chunk_tiles,
-        epilogue=epilogue,
     )
 
 
@@ -402,111 +397,7 @@ def make_gemm_gfx950_kernel_name(param: GemmGfx950Param) -> str:
     b_layout = "t" if param.b_is_transposed else "n"
     name += f"_l{a_layout}{b_layout}"
     name += "_phti" if param.use_half_tile_interleaved else "_pft"
-    if param.epilogue:
-        name += f"_epi{param.epilogue[:12]}"
     return name
-
-
-@dataclass(frozen=True, slots=True)
-class GemmEpilogue:
-    """Replaces the output store of a GEMM tile.
-
-    The kernel stages each output tile through LDS in the output dtype, so
-    that every thread holds ``num_vectors`` vectors of ``vec`` consecutive
-    columns of one row. ``load(tile)`` runs before that LDS round trip, so
-    the loads it issues overlap it; ``store(tile, loaded)`` runs after it,
-    with ``loaded`` being what ``load`` returned, and must store the tile.
-    """
-
-    load: Any
-    store: Any
-
-
-_EPILOGUES: dict[str, GemmEpilogue] = {}
-
-
-def register_gemm_epilogue(tag: str, epilogue: GemmEpilogue) -> None:
-    """Make ``epilogue`` available to kernels built with ``epilogue=tag``.
-
-    The tag is part of the kernel's compile cache key, so it must change
-    whenever the epilogue code does.
-    """
-    _EPILOGUES[tag] = epilogue
-
-
-@dataclass(slots=True, kw_only=True, eq=False)
-class EpilogueTile:
-    """One thread's share of an output tile, as seen by a GemmEpilogue.
-
-    ``frag`` holds ``num_vectors * vec`` output-dtype values; element
-    ``v * vec + j`` is at row ``row(v)`` and column ``col + j``. A thread's
-    vectors all share the same columns. Store threads of a workgroup with
-    more of them than the tile has rows hold no values; their rows are ``m``.
-    """
-
-    frag: Any
-    rows: Any
-    cols: Any
-    pred: Any
-    row_base: Any
-    col_base: Any
-    m: Any
-    n: Any
-    vec: int
-    num_vectors: int
-    r2g: Any
-    out: Any
-    partition_output: Any
-    args: Any
-    tile_m: int
-
-    def row(self, v):
-        row = fx.get_scalar(self.rows[v])
-        return (row < self.tile_m).select(self.row_base + row, self.m)
-
-    @property
-    def col(self):
-        return self.col_base + fx.get_scalar(self.cols[0])
-
-
-def make_epilogue_tile(
-    *,
-    frag,
-    rows,
-    cols,
-    pred,
-    tile_shape,
-    tile_coord,
-    m,
-    n,
-    vec,
-    r2g,
-    out,
-    thr_copy,
-    args,
-):
-    def partition_output(tensor):
-        buf = fx.rocdl.make_buffer_tensor(tensor, max_size=False)
-        tile = fx.flat_divide(buf, tile_shape)[None, None, *tile_coord]
-        return thr_copy.partition_D(tile)
-
-    return EpilogueTile(
-        frag=frag,
-        rows=rows,
-        cols=cols,
-        pred=pred,
-        row_base=tile_coord[0] * tile_shape[0],
-        col_base=tile_coord[1] * tile_shape[1],
-        m=m,
-        n=n,
-        vec=vec,
-        num_vectors=fx.size(pred.shape).unpack(),
-        r2g=r2g,
-        out=out,
-        partition_output=partition_output,
-        args=args,
-        tile_m=tile_shape[0],
-    )
 
 
 class BlockSwizzle:
@@ -957,10 +848,8 @@ def gemm_gfx950_kernel(
     # Empty tuples have no device ABI operands for the unscaled dtypes.
     scale_a=(),
     scale_b=(),
-    epi_args=(),
 ):
     is_mxfp = param.in_dtype_id in (GEMM_DTYPE_MXFP4, GEMM_DTYPE_MXFP8)
-    epilogue = _EPILOGUES.get(param.epilogue)
     block_k_storage = param.block_k // (
         2 if param.in_dtype_id == GEMM_DTYPE_MXFP4 else 1
     )
@@ -1262,24 +1151,6 @@ def gemm_gfx950_kernel(
         compute_stage(current_stage, main_loop_end + s)
         current_stage = (current_stage + 1) % stages
 
-    if const_expr(epilogue is not None):
-        epilogue_tile = make_epilogue_tile(
-            frag=frag_C_cshuffle,
-            rows=thr_cRow,
-            cols=thr_cCol,
-            pred=pred_C,
-            tile_shape=(block_m, block_n),
-            tile_coord=(bid_m, bid_n),
-            m=m,
-            n=n,
-            vec=cshuffle_vec_size,
-            r2g=buffer_copy_atom,
-            out=thr_gC,
-            thr_copy=thr_copy_cshuffle,
-            args=epi_args,
-        )
-        epilogue_loaded = epilogue.load(epilogue_tile)
-
     frag_C_out = fx.make_fragment_like(frag_C, cshuffle_dtype)
     if const_expr(is_mxfp):
         for i in range_constexpr(fx.size(frag_C.shape).unpack()):
@@ -1299,10 +1170,7 @@ def gemm_gfx950_kernel(
 
     fx.gpu.barrier()
     fx.copy(uni_copy_atom, thr_sC, frag_C_cshuffle)
-    if const_expr(epilogue is None):
-        fx.copy(buffer_copy_atom, frag_C_cshuffle, thr_gC, pred=pred_C)
-    else:
-        epilogue.store(epilogue_tile, epilogue_loaded)
+    fx.copy(buffer_copy_atom, frag_C_cshuffle, thr_gC, pred=pred_C)
 
 
 @flyc.kernel
@@ -1321,10 +1189,8 @@ def gemm_hti_gfx950_kernel(
     # Empty tuples have no device ABI operands for the unscaled dtypes.
     scale_a=(),
     scale_b=(),
-    epi_args=(),
 ):
     is_mxfp = param.in_dtype_id in (GEMM_DTYPE_MXFP4, GEMM_DTYPE_MXFP8)
-    epilogue = _EPILOGUES.get(param.epilogue)
     operand_fragment_dtype = _operand_fragment_dtype(param)
     elements_per_byte = 2 if const_expr(param.in_dtype_id == GEMM_DTYPE_MXFP4) else 1
     cshuffle_dtype = (
@@ -1743,24 +1609,6 @@ def gemm_hti_gfx950_kernel(
                 & (col_idx < n)
             )
 
-        if const_expr(epilogue is not None):
-            epilogue_tile = make_epilogue_tile(
-                frag=frag_C_cshuffle,
-                rows=thr_cRow,
-                cols=thr_cCol,
-                pred=pred_C,
-                tile_shape=(half_block_m, half_block_n),
-                tile_coord=(bid_m * 2 + m_part, bid_n * 2 + n_part),
-                m=m,
-                n=n,
-                vec=param.cshuffle_r2g_vec_size,
-                r2g=r2g,
-                out=thr_gC,
-                thr_copy=thr_copy_cshuffle,
-                args=epi_args,
-            )
-            epilogue_loaded = epilogue.load(epilogue_tile)
-
         frag_C_out = fx.make_fragment_like(frag_C, cshuffle_dtype)
         for i in range_constexpr(fx.size(frag_C.shape).unpack()):
             val = frag_C[i]
@@ -1779,15 +1627,12 @@ def gemm_hti_gfx950_kernel(
 
         fx.gpu.barrier()
         fx.copy(s2r, thr_sC, frag_C_cshuffle)
-        if const_expr(epilogue is None):
-            fx.copy(
-                r2g,
-                frag_C_cshuffle,
-                thr_gC,
-                pred=pred_C,
-            )
-        else:
-            epilogue.store(epilogue_tile, epilogue_loaded)
+        fx.copy(
+            r2g,
+            frag_C_cshuffle,
+            thr_gC,
+            pred=pred_C,
+        )
         fx.gpu.barrier()
 
     c00 = make_c_fragment(0, 0)
@@ -1895,7 +1740,7 @@ def gemm_hti_gfx950_kernel(
     store_half_tile(1, 1, c11)
 
 
-def _launch_gemm(out, a, b, bias, param, stream, scale_a=(), scale_b=(), epi_args=()):
+def _launch_gemm(out, a, b, bias, param, stream, scale_a=(), scale_b=()):
     m = fx.Int32(fx.get_scalar(a.shape[0]))
     n = fx.Int32(fx.get_scalar(b.shape[1]))
     k = fx.Int32(fx.get_scalar(a.shape[1]))
@@ -1931,7 +1776,6 @@ def _launch_gemm(out, a, b, bias, param, stream, scale_a=(), scale_b=(), epi_arg
         param,
         scale_a,
         scale_b,
-        epi_args,
     ).launch(
         grid=(num_pid_m * num_pid_n, 1, 1),
         block=(param.block_threads, 1, 1),
