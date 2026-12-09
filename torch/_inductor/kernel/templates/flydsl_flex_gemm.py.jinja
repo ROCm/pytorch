@@ -66,9 +66,11 @@ def _inductor_tensor_arg(tensor):
 def _epilogue_arg(tensor, extent, words):
     # Flat view from the tensor's data pointer, which the epilogue indexes
     # with Inductor's flat offsets; None keeps the tensor as it is. The
-    # epilogue reads and writes bool tensors as bytes, and stores vectors
-    # through views as int32 words.
-    if tensor.dtype == torch.bool:
+    # epilogue reads and writes bool and one-byte float tensors as bytes, and
+    # stores vectors through views as int32 words.
+    if tensor.dtype == torch.bool or (
+        tensor.dtype.is_floating_point and tensor.element_size() == 1
+    ):
         tensor = tensor.view(torch.uint8)
     if extent is None:
         return tensor
