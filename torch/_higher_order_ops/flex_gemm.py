@@ -118,9 +118,9 @@ def flex_gemm_body_decomposition_table(
     kernel_options: dict[str, Any],
     decomposition_table: Mapping[torch._ops.OpOverload, Callable[..., Any]],
 ) -> dict[torch._ops.OpOverload, Callable[..., Any]] | None:
-    """Override composite body decompositions enabled by QUACK fast math."""
+    """Override composite body decompositions enabled by fast math."""
     if (
-        kernel_options.get("backend") != "QUACK"
+        kernel_options.get("backend") not in ("QUACK", "FLYDSL")
         or kernel_options.get("fast_math") is not True
     ):
         return None

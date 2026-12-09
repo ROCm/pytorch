@@ -63,15 +63,20 @@ def _inductor_tensor_arg(tensor):
     return flyc.from_torch_tensor(tensor).mark_layout_dynamic()
 
 
-def _epilogue_arg(tensor, extent):
+def _epilogue_arg(tensor, extent, words):
     # Flat view from the tensor's data pointer, which the epilogue indexes
     # with Inductor's flat offsets; None keeps the tensor as it is. The
-    # epilogue reads and writes bool tensors as bytes.
+    # epilogue reads and writes bool tensors as bytes, and stores vectors
+    # through views as int32 words.
     if tensor.dtype == torch.bool:
         tensor = tensor.view(torch.uint8)
     if extent is None:
         return tensor
-    return tensor.as_strided((extent,), (1,))
+    flat = tensor.as_strided((extent,), (1,))
+    if not words:
+        return flat
+    num_words = extent * flat.element_size() // 4
+    return flat.view(torch.uint8)[: 4 * num_words].view(torch.int32)
 
 
 {% if IS_MXFP %}
@@ -87,9 +92,10 @@ def _epilogue_arg(tensor, extent):
     scale_b = scale_b.view(torch.uint8)
 {% endif %}
     epilogue_inputs = {{epilogue_inputs()}}
+    epilogue_tensors = (*epilogue_inputs, output)
     epilogue_args = tuple(
-        _epilogue_arg(tensor, extent)
-        for tensor, extent in zip((*epilogue_inputs, output), EPILOGUE_ARG_EXTENTS)
+        _epilogue_arg(epilogue_tensors[index], extent, words)
+        for index, extent, words in EPILOGUE_ARGS
     )
     bias = epilogue_inputs[EPILOGUE_BIAS] if EPILOGUE_BIAS >= 0 else output
 
