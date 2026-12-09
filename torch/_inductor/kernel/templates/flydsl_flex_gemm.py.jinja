@@ -57,6 +57,8 @@ _flex_gemm = FlexGemm(
 
 {% if IS_MXFP %}
 {{def_kernel("mat1", "mat2", "scale_a", "scale_b")}}
+{% elif IS_GROUPED %}
+{{def_kernel("mat1", "mat2", "offs")}}
 {% else %}
 {{def_kernel("mat1", "mat2")}}
 {% endif %}
@@ -68,6 +70,8 @@ _flex_gemm = FlexGemm(
 {% if IS_MXFP %}
         scale_a=scale_a,
         scale_b=scale_b,
+{% elif IS_GROUPED %}
+        offs=offs,
 {% endif %}
         epilogue_inputs={{epilogue_inputs()}},
         stream=stream,

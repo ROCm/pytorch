@@ -12,7 +12,7 @@ from torch._inductor.kernel import flykernels_utils
 
 PACKAGE = "flykernels.flex_gemm"
 # The kernel package interface this lowering is written against.
-API_VERSION = 1
+API_VERSION = 2
 
 
 @functools.cache

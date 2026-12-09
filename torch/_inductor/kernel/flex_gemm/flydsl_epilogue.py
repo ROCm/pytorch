@@ -8,9 +8,10 @@ output dtype, after which every thread holds vectors of ``VEC`` consecutive
 columns of one row (see ``GemmEpilogue`` in the kernel). The epilogue is
 generated as
 straight-line FlyDSL code for one such vector, evaluated once per lane with the
-lane's column fixed. Groups of the tile are whole within a vector, so grouped
-reductions are unrolled over their lanes and contracted outputs hold one value
-per group. Capture loads that do not depend on the row are issued once per tile,
+lane's column fixed. Column groups are whole within a vector or span adjacent
+threads, and row groups span threads of one wave, so grouped reductions are
+unrolled over their lanes and shuffled across threads, and contracted outputs
+hold one value per group. Capture loads that do not depend on the row are issued once per tile,
 before the LDS round trip.
 
 The epilogue is analyzed by the same code as the TRITON grouped epilogue: it is
@@ -21,18 +22,21 @@ checked against the tile domains before any kernel is built.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import dataclasses
 import functools
 import hashlib
 import itertools
 import logging
 import math
+import re
 from typing import Any, TYPE_CHECKING
 
 import sympy
 
 import torch
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import FloorDiv
 
 from ... import config, ir
 from ...codegen.common import IndentedBuffer
@@ -105,9 +109,30 @@ _UNARY_MATH = {
 }
 
 
+# Dynamic sizes the epilogue being generated reads at runtime: expressions
+# of size symbols, by the variable that holds their value (see _FlyCode).
+_SIZES: contextvars.ContextVar[dict[str, sympy.Expr]] = contextvars.ContextVar(
+    "flydsl_epilogue_sizes"
+)
+# What each of those variables is set to, from the epilogue tile.
+_SIZE_VALUES = {"epi_m": "t.m", "epi_batches": "t.batches"}
+
+
 def _print_index(index: sympy.Expr) -> str:
     from ...codegen.common import PythonPrinter
 
+    index = sympy.sympify(index)
+    for name, size in _SIZES.get({}).items():
+        if size.free_symbols:
+            index = index.subs(size, sympy.Symbol(name, integer=True, positive=True))
+    unknown = [
+        symbol for symbol in index.free_symbols if not str(symbol).startswith("epi_")
+    ]
+    if unknown:
+        raise _reject(
+            f"the epilogue indexes with sizes {sorted(map(str, unknown))}, which "
+            "FlyDSL reads only as the GEMM's rows and batches"
+        )
     return PythonPrinter().doprint(index)
 
 
@@ -151,9 +176,10 @@ class _Var:
 class _FlyCode:
     """The generated load and store phases, with common subexpressions shared."""
 
-    def __init__(self, vec: int, group: int) -> None:
+    def __init__(self, vec: int, group: int, row_group: int = 1) -> None:
         self.vec = vec
         self.group = group
+        self.row_group = row_group
         self.load_lines: list[str] = []
         self.body_lines: list[str] = []
         self.loaded: list[str] = []
@@ -220,7 +246,8 @@ class _FlyCode:
             yield
 
     def render(self) -> str:
-        prelude = ["epi_col = t.col"]
+        prelude = [f"{name} = {_SIZE_VALUES[name]}" for name in _SIZES.get({})]
+        prelude.append("epi_col = t.col")
         if self.group > 1:
             prelude.append(f"epi_cgrp = epi_col // {self.group}")
         else:
@@ -253,6 +280,9 @@ class _FlyCode:
             code.writeline("for epi_v in range_constexpr(t.num_vectors):")
             with code.indent():
                 code.writeline("epi_row = t.row(epi_v)")
+                if self.row_group > 1:
+                    code.writeline(f"epi_rgrp = epi_row // {self.row_group}")
+                    code.writeline(f"epi_rrem = epi_row % {self.row_group}")
                 code.writelines(self.body_lines)
             code.writelines(self.post_lines)
         return code.getvalue()
@@ -558,6 +588,10 @@ class _FlyOps(DefaultHandler):
 _ROW = sympy_index_symbol("epi_row")
 _CGRP = sympy_index_symbol("epi_cgrp")
 _CREM = sympy_index_symbol("epi_crem")
+# The thread's row group and row within it, for groups of rows.
+_RGRP = sympy_index_symbol("epi_rgrp")
+_RREM = sympy_index_symbol("epi_rrem")
+_ROW_VARS = re.compile(r"\bepi_r(ow|grp|rem)\b")
 
 
 class _FlyEpilogueOps(_EpilogueOps):
@@ -582,20 +616,43 @@ class _FlyEpilogueOps(_EpilogueOps):
 
     # Lane coordinates.
 
+    @property
+    def col_group(self) -> int:
+        """Columns per group: 1 when groups are of rows."""
+        grouping = self.epilogue.grouping
+        return grouping.group if grouping.axis == 1 else 1
+
+    @property
+    def row_reduced(self) -> bool:
+        """Whether the current domain holds one value per group of rows."""
+        grouping = self.epilogue.grouping
+        return grouping.axis == 0 and self.current is grouping.reduced
+
     def lanes(self, domain: Any) -> int:
         grouping = self.epilogue.grouping
         if domain is grouping.reduced:
-            return max(self.code.vec // grouping.group, 1)
+            return max(self.code.vec // self.col_group, 1)
         return self.code.vec
 
     @property
     def wide(self) -> bool:
         """Whether a group spans the vectors of several adjacent threads."""
-        return self.epilogue.grouping.group > self.code.vec
+        return self.col_group > self.code.vec
 
     def lane_subs(self) -> dict[sympy.Symbol, sympy.Expr]:
         grouping = self.epilogue.grouping
         g, lane, domain = grouping.group, self.lane, self.current
+        if grouping.axis == 0:
+            # A thread's lanes are columns of its row; a group's rows are
+            # in the threads row_threads lanes apart.
+            if domain is grouping.tile:
+                row: tuple[sympy.Expr, ...] = (_ROW,)
+            elif domain is grouping.full:
+                row = (_RGRP, _RREM)
+            else:
+                row = (_RGRP,)
+            *rows, col = domain.ranges
+            return {**dict(zip(rows, row)), col: _CGRP + lane}
         # A wide group's threads start at epi_crem within it, a narrow
         # group's lanes at multiples of g within the thread's vector.
         first = _CREM + lane if self.wide else sympy.Integer(lane % g)
@@ -618,6 +675,12 @@ class _FlyEpilogueOps(_EpilogueOps):
     def lane_index(self, index: sympy.Expr) -> sympy.Expr:
         """The index of the current lane, in the thread's row and column group."""
         index = sympy.expand(self.current.simplify(index).xreplace(self.lane_subs()))
+        # Rows a whole group apart: epi_rgrp * g + epi_rrem is epi_row.
+        rem = index.coeff(_RREM)
+        if rem != 0 and index.coeff(_RGRP) == rem * self.epilogue.grouping.group:
+            index = sympy.expand(
+                index + rem * (_ROW - _RREM - self.epilogue.grouping.group * _RGRP)
+            )
         return V.graph.sizevars.simplify(index)
 
     def print_index(self, index: sympy.Expr) -> str:
@@ -625,8 +688,13 @@ class _FlyEpilogueOps(_EpilogueOps):
 
     def lane_mask(self) -> str:
         grouping = self.epilogue.grouping
-        m, n = (int(s) for s in self.epilogue.acc_layout.size)
+        m, n = (_print_index(s) for s in self.epilogue.acc_layout.size)
         g = grouping.group
+        if self.row_reduced:
+            # The group's first row's thread stores what its threads reduced.
+            return (
+                f"((epi_row < {m}) & (epi_rrem == 0) & (epi_col + {self.lane} < {n}))"
+            )
         if self.current is not grouping.reduced:
             return f"((epi_row < {m}) & (epi_col + {self.lane} < {n}))"
         if self.wide:
@@ -667,7 +735,7 @@ class _FlyEpilogueOps(_EpilogueOps):
         compute = self.compute_dtype(dtype)
         printed = self.print_index(index)
         line = f"{self.code.buffer(self.arg_index[name])}[{printed}]"
-        hoist = "epi_row" not in printed
+        hoist = not _ROW_VARS.search(printed)
         if dtype in _BYTE_FLOATS:
             byte = self.code.emit(line, dtype, hoist=hoist)
             return (
@@ -679,7 +747,7 @@ class _FlyEpilogueOps(_EpilogueOps):
             line = f"({line} != fx.Uint8(0))"
         elif compute is not dtype:
             line += f".to({_fly_type(compute)})"
-        return self.code.emit(line, compute, hoist="epi_row" not in printed)
+        return self.code.emit(line, compute, hoist=hoist)
 
     def acc_value(self, coords: Sequence[sympy.Expr]) -> Any:
         return self.acc_lane(self.lane_col())
@@ -729,7 +797,7 @@ class _FlyEpilogueOps(_EpilogueOps):
             groups = self.reduce(buffer.get_name(), data)
             if domain is grouping.reduced:
                 return groups[self.lane]
-            return groups[self.lane // grouping.group]
+            return groups[self.lane // self.col_group]
         if isinstance(data, ir.Pointwise):
             return self.round_to(data.inner_fn(coords), data.dtype, ())
         raise _reject(f"intermediate {buffer.get_name()} is not pointwise")
@@ -760,6 +828,23 @@ class _FlyEpilogueOps(_EpilogueOps):
         vec = self.code.vec
         groups = []
         saved = self.lane
+        if grouping.axis == 0:
+            # Each lane reduces its column over the group's threads.
+            with self.in_domain(full):
+                for lane in range(vec):
+                    self.lane = lane
+                    value = self.materialize(reduction.inner_fn(index, rindex))
+                    value = self.fly.cast(value, self.compute_dtype(reduction.dtype))
+                    groups.append(
+                        self.butterfly(
+                            reduction.reduction_type, value, g, stride="t.row_threads"
+                        )
+                    )
+            self.lane = saved
+            with self.in_domain(grouping.reduced):
+                groups = [self.round_to(v, reduction.dtype, ()) for v in groups]
+            self.reduced_values[name] = groups
+            return groups
         with self.in_domain(full):
             # A wide group's lanes in this thread are all of its vector.
             lanes = min(g, vec)
@@ -783,14 +868,17 @@ class _FlyEpilogueOps(_EpilogueOps):
         self.reduced_values[name] = groups
         return groups
 
-    def butterfly(self, reduction_type: str, value: _Var, threads: int) -> _Var:
-        """Combine a value across a group's adjacent threads, in each of them."""
+    def butterfly(
+        self, reduction_type: str, value: _Var, threads: int, stride: str = "1"
+    ) -> _Var:
+        """Combine a value across a group's ``threads`` threads, ``stride``
+        lanes apart, in each of them."""
         fly = self.fly
         shuffled = fly.cast(value, torch.int32) if value.dtype is torch.bool else value
         offset = 1
         while offset < threads:
             other = self.code.emit(
-                f"{shuffled}.shuffle_xor({offset}, 64)", shuffled.dtype
+                f"{shuffled}.shuffle_xor({offset} * {stride}, 64)", shuffled.dtype
             )
             if value.dtype is torch.bool:
                 other = fly.cast(other, torch.bool)
@@ -849,7 +937,7 @@ class _FlyEpilogueOps(_EpilogueOps):
         layout = self.output_layout(output)
         dtype = layout.dtype
         buf = self.code.buffer(self.output_arg(output))
-        extent = self.output_extent(output)
+        extent = _print_index(self.output_extent(output))
         if dtype is torch.bool:
             fly = "fx.Uint8"
             stored = [f"{v}.select(fx.Uint8(1), fx.Uint8(0))" for _, v, _ in pending]
@@ -870,26 +958,30 @@ class _FlyEpilogueOps(_EpilogueOps):
         itemsize = 1 if dtype is torch.bool else dtype.itemsize
         words = chunk * itemsize // 4
         vbuf = self.code.word_vectors(self.output_arg(output), words)
-        words_extent = extent * itemsize // 4
+        words_extent = _print_index(
+            FloorDiv(self.output_extent(output) * itemsize, 4 * words)
+        )
         base = _print_index(pending[0][0])
-        m, n = (int(s) for s in self.epilogue.acc_layout.size)
+        m, n = (_print_index(s) for s in self.epilogue.acc_layout.size)
         # All lanes of a thread share its row and, as N % vec == 0, its validity.
         mask = f"((epi_row < {m}) & (epi_col < {n}))"
+        if self.row_reduced:
+            mask = f"({mask} & (epi_rrem == 0))"
         for group, lanes in groups.items():
             values = ", ".join(stored[i] for i in lanes)
             index = f"({base}) // {chunk}" + (f" + {group}" if group else "")
             self.code.body_lines.append(
                 f"fge.store_vector({vbuf}, {mask}.select({index}, "
-                f"{words_extent // words}), [{values}], {fly})"
+                f"{words_extent}), [{values}], {fly})"
             )
 
     def vector_chunks(
         self, indices: list[sympy.Expr], dtype: torch.dtype
     ) -> tuple[int, dict[int, list[int]]] | None:
         """Split lane indices into aligned runs of a vector store, if they are."""
-        m, n = (int(s) for s in self.epilogue.acc_layout.size)
-        vec, g = self.code.vec, self.epilogue.grouping.group
-        if n % vec:
+        n = self.epilogue.acc_layout.size[1]
+        vec, g = self.code.vec, self.col_group
+        if not isinstance(n, sympy.Integer) or n % vec:
             return None
         offsets = []
         for index in indices:
@@ -899,7 +991,7 @@ class _FlyEpilogueOps(_EpilogueOps):
             offsets.append(int(offset))
         # The thread's column group starts at a multiple of vec // g.
         try:
-            poly = sympy.Poly(indices[0], _ROW, _CGRP, _CREM)
+            poly = sympy.Poly(indices[0], _ROW, _CGRP, _CREM, _RGRP)
         except sympy.PolynomialError:
             return None
         if poly.total_degree() > 1 or not all(
@@ -910,11 +1002,12 @@ class _FlyEpilogueOps(_EpilogueOps):
         cgrp = int(poly.coeff_monomial(_CGRP)) * max(vec // g, 1)
         # A wide group's threads start at multiples of vec within it.
         crem = int(poly.coeff_monomial(_CREM)) * vec
+        rgrp = int(poly.coeff_monomial(_RGRP))
         const = int(poly.coeff_monomial(1))
         itemsize = 1 if dtype is torch.bool else dtype.itemsize
         chunk = 16 // itemsize
         while chunk > 1 and chunk * itemsize >= 4:
-            if all(c % chunk == 0 for c in (row, cgrp, crem, const)):
+            if all(c % chunk == 0 for c in (row, cgrp, crem, rgrp, const)):
                 groups: dict[int, list[int | None]] = {}
                 for lane, offset in enumerate(offsets):
                     slots = groups.setdefault(offset // chunk, [None] * chunk)
@@ -1029,7 +1122,7 @@ def {{kernel_name}}_precompile(
                     tuple(shape), tuple(stride), dtype=getattr(torch, dtype), device="cpu"
                 )
 
-            names = ("mat1", "mat2"{% if IS_MXFP %}, "scale_a", "scale_b"{% endif %})
+            names = ("mat1", "mat2"{% if IS_MXFP %}, "scale_a", "scale_b"{% elif IS_GROUPED %}, "offs"{% endif %})
             args = [
                 _fake(precompile_shapes[name], precompile_strides[name], precompile_dtypes[name])
                 for name in names
@@ -1059,14 +1152,12 @@ def _is_row_major_tile(layout: ir.Layout, m: int, n: int) -> bool:
     )
 
 
-def _storage_extent(layout: ir.Layout) -> int:
-    sizevars = V.graph.sizevars
+def _storage_extent(layout: ir.Layout) -> sympy.Expr:
+    """Elements ``layout`` spans from its storage offset 0."""
     extent = 1 + sum(
-        (int(sizevars.optimization_hint(size)) - 1)
-        * int(sizevars.optimization_hint(stride))
-        for size, stride in zip(layout.size, layout.stride)
+        (size - 1) * stride for size, stride in zip(layout.size, layout.stride)
     )
-    return extent + int(sizevars.optimization_hint(layout.offset))
+    return V.graph.sizevars.simplify(sympy.expand(extent + layout.offset))
 
 
 class _FlyEpilogueGen(_FlyEpilogueOps):
@@ -1081,7 +1172,12 @@ class _FlyEpilogueGen(_FlyEpilogueOps):
         tile_args: OrderedSet[int],
     ) -> None:
         self.plan = plan
-        code = _FlyCode(vec, epilogue.grouping.group)
+        grouping = epilogue.grouping
+        code = _FlyCode(
+            vec,
+            grouping.group if grouping.axis == 1 else 1,
+            grouping.group if grouping.axis == 0 else 1,
+        )
         code.num_args = len(args) + 1
         arg_index = {node.get_name(): i for i, node in enumerate(args)}
         super().__init__(epilogue, code, arg_index)
@@ -1099,18 +1195,23 @@ class _FlyEpilogueGen(_FlyEpilogueOps):
             return len(self.args)
         return self.arg_index[output.target.get_name()]
 
-    def output_extent(self, output: _Output) -> int:
+    def output_extent(self, output: _Output) -> sympy.Expr:
         return _storage_extent(self.output_layout(output))
 
     def generate(self) -> str:
         epilogue = self.epilogue
-        m, n = (int(s) for s in epilogue.acc_layout.size)
+        m, n = epilogue.acc_layout.size
         acc_dtype = epilogue.acc_dtype
         for output in epilogue.outputs:
             layout = self.output_layout(output)
-            # Without grouping the reduced lanes are the tile lanes.
+            # Without grouping the reduced lanes are the tile lanes. Tiles
+            # are per batch or group, so their aux outputs are stored by row.
             if (
-                output.lanes == 1
+                (
+                    output.target is None
+                    or (self.plan.batch is None and not self.plan.grouped)
+                )
+                and output.lanes == 1
                 and (output.domain != "reduced" or epilogue.grouping.group == 1)
                 and layout.dtype == acc_dtype
                 and _is_row_major_tile(layout, m, n)
@@ -1142,9 +1243,16 @@ def _flydsl_rejection(plan: EpiloguePlan) -> str | None:
         plan.beta == 1 and isinstance(plan.bias_input, ir.Buffer)
     ):
         return "addmm bias must be a buffer added with beta 1"
-    if plan.grouping.axis != 1 and plan.grouping.group != 1:
-        return "FlyDSL epilogues group columns only"
     group = plan.grouping.group
+    if plan.grouped and plan.batch is None and plan.grouping.axis == 0 and group > 1:
+        return "varlen-M grouped_mm epilogues cannot group rows, which span its groups"
+    if plan.grouping.axis == 0:
+        rows = plan.m if plan.batch is None else plan.main_inputs[0].get_size()[-2]
+        if group > flydsl_kernels.plan.WAVE_SIZE:
+            return f"row groups must be at most {flydsl_kernels.plan.WAVE_SIZE} rows"
+        if not sizevars.guard_or_false(sympy.Eq(sympy.Mod(rows, group), 0)):
+            return "the GEMM's rows must be a multiple of the row group"
+        group = 1
     max_vec = flydsl_kernels.plan.MAX_STORE_VECTOR
     if group > max_vec and (group & (group - 1) or group > 64 * max_vec):
         return (
@@ -1154,42 +1262,86 @@ def _flydsl_rejection(plan: EpiloguePlan) -> str | None:
     names = [node.get_name() for node in plan.main_inputs]
     if any(capture.get_name() in names for capture in plan.captures):
         return "the epilogue reads a GEMM operand"
-    for node in [*plan.main_inputs, *plan.captures, plan.main_layout]:
-        layout = node if isinstance(node, ir.Layout) else node.get_layout()
-        if any(
-            not isinstance(sizevars.simplify(e), sympy.Integer)
-            for e in (*layout.size, *layout.stride, layout.offset)
-        ):
-            return "FlyDSL FlexGEMM needs static shapes and layouts"
-    for node in [*plan.captures, plan.main_layout]:
-        layout = node if isinstance(node, ir.Layout) else node.get_layout()
-        if _storage_extent(layout) * layout.dtype.itemsize >= 2**31:
-            return "epilogue tensors must span less than 2 GiB"
+    if not isinstance(sizevars.simplify(plan.n), sympy.Integer):
+        return "FlyDSL FlexGEMM needs a static N"
+    for node in plan.main_inputs:
+        if not isinstance(sizevars.simplify(node.get_layout().offset), sympy.Integer):
+            return "GEMM operands need static storage offsets"
+    # Buffer resources address at most 4 GiB, and epilogue offsets are Int32.
+    for nodes, limit, what in (
+        (plan.main_inputs, 2**32, "GEMM operands must span less than 4 GiB"),
+        (
+            [*plan.captures, plan.main_layout],
+            2**31,
+            "epilogue tensors must span less than 2 GiB",
+        ),
+    ):
+        for node in nodes:
+            layout = node if isinstance(node, ir.Layout) else node.get_layout()
+            span = _storage_extent(layout) * layout.dtype.itemsize
+            if not sizevars.guard_or_false(sympy.Lt(span, limit)):
+                return what
     return None
+
+
+def _dynamic_sizes(plan: EpiloguePlan) -> dict[str, sympy.Expr]:
+    """The symbolic sizes epilogues read from the tile, by variable name."""
+    sizevars = V.graph.sizevars
+    rows = plan.m if plan.batch is None else plan.main_inputs[0].get_size()[-2]
+    sizes = {"epi_m": sizevars.simplify(rows)}
+    if plan.batch is not None:
+        sizes["epi_batches"] = sizevars.simplify(plan.batch)
+    return {name: size for name, size in sizes.items() if size.free_symbols}
+
+
+def _meets_requirements(plan: EpiloguePlan, problem: Any, config: Any) -> bool:
+    """Whether ``config`` handles every runtime size the graph admits.
+
+    The divisors depend on the problem alone, so guarding on them specializes
+    the graph no more than any choice would; a minimum K is per config, so
+    configs needing one run only static K."""
+    sizevars = V.graph.sizevars
+    requirements = flydsl_kernels.plan.requirements(problem, config)
+    k = plan.main_inputs[0].get_size()[-1]
+    k = k * (problem.k // sizevars.optimization_hint(k))  # two fp4 per byte
+    rows = plan.m if plan.batch is None else plan.main_inputs[0].get_size()[-2]
+    conditions = [
+        sympy.Eq(sympy.Mod(rows, requirements.m), 0),
+        sympy.Eq(sympy.Mod(plan.n, requirements.n), 0),
+        sympy.Eq(sympy.Mod(k, requirements.k), 0),
+    ]
+    return all(
+        sizevars.guard_or_false(condition) for condition in conditions
+    ) and sizevars.statically_known_geq(k, requirements.k_min)
 
 
 def _tensor_spec(layout: ir.Layout) -> Any:
     sizevars = V.graph.sizevars
     return flydsl_kernels.interface.TensorSpec(
-        tuple(int(sizevars.simplify(s)) for s in layout.size),
-        tuple(int(sizevars.simplify(s)) for s in layout.stride),
+        tuple(sizevars.optimization_hints(layout.size)),
+        tuple(sizevars.optimization_hints(layout.stride)),
         layout.dtype,
-        int(sizevars.simplify(layout.offset)),
+        sizevars.optimization_hint(layout.offset),
     )
 
 
 def _flydsl_problem(plan: EpiloguePlan, bias_input: ir.IRNode | None) -> Any:
-    """The kernel's view of the GEMM, which writes the [M, N] output in the
-    accumulator dtype the epilogue reads."""
-    m, n = (int(V.graph.sizevars.simplify(s)) for s in (plan.m, plan.n))
-    a, b, *scales = (_tensor_spec(node.get_layout()) for node in plan.main_inputs)
+    """The kernel's view of the GEMM, which writes the [M, N] output, or
+    [B, M, N] batched, in the accumulator dtype the epilogue reads."""
+    a, b, *rest = (_tensor_spec(node.get_layout()) for node in plan.main_inputs)
+    offs = rest.pop() if plan.grouped else None
+    shape = (*a.shape[:-1], b.shape[-1])
+    if plan.grouped and plan.batch is not None:
+        shape = (offs.shape[0], *shape)
+    stride = (shape[1] * shape[2], shape[2], 1) if len(shape) == 3 else (shape[1], 1)
     problem, reason = flydsl_kernels.interface.problem_for(
         a,
         b,
-        flydsl_kernels.interface.TensorSpec((m, n), (n, 1), plan.acc_dtype),
-        scale_a=scales[0] if scales else None,
-        scale_b=scales[1] if scales else None,
+        flydsl_kernels.interface.TensorSpec(shape, stride, plan.acc_dtype),
+        scale_a=rest[0] if rest else None,
+        scale_b=rest[1] if rest else None,
         bias=None if bias_input is None else _tensor_spec(bias_input.get_layout()),
+        offs=offs,
         num_xccs=flydsl_xcc_count(plan.device),
     )
     if problem is None:
@@ -1201,15 +1353,48 @@ def _flydsl_problem(plan: EpiloguePlan, bias_input: ir.IRNode | None) -> Any:
 FLYDSL_DEFAULT_CHOICES = 4
 
 
-def _flydsl_choices(plan: EpiloguePlan, problem: Any, autotune: bool) -> list[Any]:
+def _benchmark_offs(node: ir.IRNode, rows: sympy.Expr) -> torch.Tensor:
+    """Evenly spaced group ends of ``rows``, for benchmarking grouped GEMMs."""
+    sizevars = V.graph.sizevars
+    groups = sizevars.optimization_hint(node.get_size()[0])
+    total = sizevars.optimization_hint(rows)
+    return torch.linspace(
+        0, total, groups + 1, dtype=torch.int32, device=node.get_device_or_error()
+    )[1:].contiguous()
+
+
+def _flydsl_choices(
+    plan: EpiloguePlan,
+    problem: Any,
+    autotune: bool,
+    constraints: dict[str, Any] | None,
+) -> list[Any]:
     exhaustive = autotune and config.max_autotune_gemm_search_space == "EXHAUSTIVE"
-    return flydsl_kernels.plan.choices(
-        problem,
-        group=plan.grouping.group if plan.grouping.axis == 1 else 1,
-        num_cus=torch.cuda.get_device_properties(plan.device).multi_processor_count,
-        exhaustive=exhaustive,
-        limit=None if autotune else FLYDSL_DEFAULT_CHOICES,
-    )
+    try:
+        choices = flydsl_kernels.plan.choices(
+            problem,
+            group=plan.grouping.group,
+            axis=plan.grouping.axis,
+            num_cus=torch.cuda.get_device_properties(plan.device).multi_processor_count,
+            exhaustive=exhaustive,
+            limit=None,
+            constraints=constraints,
+        )
+    except ValueError as e:
+        raise NotImplementedError(f"FlexGEMM FLYDSL config: {e}") from e
+    choices = [
+        choice
+        for choice in choices
+        if _meets_requirements(plan, problem, choice.config)
+    ]
+    if not autotune:
+        choices = choices[:FLYDSL_DEFAULT_CHOICES]
+    if constraints and not choices:
+        raise NotImplementedError(
+            "no supported FlyDSL GemmConfig matches "
+            f"config_constraints={constraints!r} for this call"
+        )
+    return choices
 
 
 def _lower(
@@ -1219,10 +1404,18 @@ def _lower(
     *,
     autotune: bool,
     fast_math: bool,
+    config_constraints: dict[str, Any] | None,
 ) -> Any:
     from .lowering import flex_gemm_autotune_view_input
 
-    plan = analyze_epilogue(body_gemm_op, subgraph, args, allow_pointwise=True)
+    plan = analyze_epilogue(
+        body_gemm_op,
+        subgraph,
+        args,
+        allow_pointwise=True,
+        allow_batched=True,
+        allow_grouped=True,
+    )
     rejection = _flydsl_rejection(plan)
     if rejection is not None:
         raise _reject(rejection)
@@ -1239,8 +1432,8 @@ def _lower(
     for out in epilogue.outputs:
         _choose_domain(epilogue, out, use_tile=True)
 
-    gemm_choices = _flydsl_choices(plan, problem, autotune)
-    sources: dict[int, tuple[str, tuple[tuple[int, int | None, bool], ...]]] = {}
+    gemm_choices = _flydsl_choices(plan, problem, autotune, config_constraints)
+    sources: dict[int, tuple[str, tuple[tuple[int, bool, bool], ...]]] = {}
     aux_targets = plan.allocate_aux_outputs()
     for index, (_, target) in enumerate(aux_targets, start=1):
         epilogue.outputs[index].target = target
@@ -1257,18 +1450,17 @@ def _lower(
             tile_args: OrderedSet[int] = OrderedSet()
             gen = _FlyEpilogueGen(plan, epilogue, vec, epilogue_inputs, tile_args)
             gen.code.fast_math = fast_math
-            source = gen.generate()
-            # (viewed tensor, flat extent or None for the tensor itself, as
-            # int32 words) per epilogue arg; the main output follows the inputs.
-            layouts = [node.get_layout() for node in epilogue_inputs]
-            layouts.append(plan.main_layout)
+            token = _SIZES.set(_dynamic_sizes(plan))
+            try:
+                source = gen.generate()
+            finally:
+                _SIZES.reset(token)
+            # (viewed tensor, flat or the tensor itself, as int32 words) per
+            # epilogue arg; the main output follows the inputs.
             epilogue_args = [
-                (i, None if i in tile_args else _storage_extent(layout), False)
-                for i, layout in enumerate(layouts)
+                (i, i not in tile_args, False) for i in range(len(epilogue_inputs) + 1)
             ]
-            epilogue_args += [
-                (i, _storage_extent(layouts[i]), True) for i in gen.code.word_args
-            ]
+            epilogue_args += [(i, True, True) for i in gen.code.word_args]
             sources[vec] = (source, tuple(epilogue_args))
         source, epilogue_args = sources[vec]
         error = flex_gemm_flydsl_template.maybe_append_choice(
@@ -1288,8 +1480,8 @@ def _lower(
             ),
             EPILOGUE_ARG_META=tuple(
                 (
-                    tuple(int(s) for s in node.get_size()),
-                    tuple(int(s) for s in node.get_stride()),
+                    tuple(V.graph.sizevars.optimization_hints(node.get_size())),
+                    tuple(V.graph.sizevars.optimization_hints(node.get_stride())),
                     str(node.get_dtype()).removeprefix("torch."),
                 )
                 for node in epilogue_inputs
@@ -1297,6 +1489,7 @@ def _lower(
             PROBLEM=dataclasses.asdict(problem),
             CONFIG=dataclasses.asdict(gemm_choice.config),
             IS_MXFP=problem.is_mx,
+            IS_GROUPED=plan.grouped,
         )
         if error is not None:
             log.debug("FlexGEMM FlyDSL config failed: %s", error)
@@ -1307,6 +1500,10 @@ def _lower(
         for index, input_node in enumerate(input_nodes)
         if isinstance(input_node, ir.ReinterpretView)
     }
+    if plan.grouped:
+        # Groups split the rows, or K of a varlen-K grouped_mm.
+        total = plan.m if plan.batch is None else plan.k
+        input_gen_fns[2] = functools.partial(_benchmark_offs, rows=total)
     with config.patch(max_autotune=True, max_autotune_gemm_backends="FLYDSL"):
         result, _ = autotune_select_algorithm(
             "flex_gemm_flydsl",
@@ -1350,15 +1547,24 @@ def lower_flydsl_flex_gemm(
     *,
     autotune: bool,
     fast_math: bool = False,
+    config_constraints: dict[str, Any] | None = None,
 ) -> Any:
     """Lower a FLYDSL FlexGEMM with its epilogue fused.
+
+    ``config_constraints`` (the ``config`` kernel option) requires
+    ``flykernels.flex_gemm.plan.GemmConfig`` fields to take given values.
 
     Returns the lowered outputs, or a string saying why it cannot be fused;
     nothing is added to the graph in that case.
     """
     try:
         return _lower(
-            body_gemm_op, subgraph, args, autotune=autotune, fast_math=fast_math
+            body_gemm_op,
+            subgraph,
+            args,
+            autotune=autotune,
+            fast_math=fast_math,
+            config_constraints=config_constraints,
         )
     except FlexGemmEpilogueUnsupported as e:
         return str(e)

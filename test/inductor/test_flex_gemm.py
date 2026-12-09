@@ -19,6 +19,7 @@ from unittest import mock
 import torch
 import torch.nn.functional as F
 import torch.utils._pytree as pytree
+from torch._dynamo.testing import CompileCounterWithBackend
 from torch._higher_order_ops import flex_gemm
 from torch._higher_order_ops.flex_gemm import (
     _SUPPORTED_FLEX_GEMM_OP_NAMES,
@@ -12799,6 +12800,326 @@ class TestFlexGemmFlyDSLFusedEpilogueDevice(TestCase):
             a,
             b,
         )
+
+    def test_config_constraints(self):
+        a, b = self.operands()
+        constraints = {"tile_m": 32, "tile_n": 64, "half_tile_interleaved": False}
+        code = self.compileAndCompare(
+            lambda a, b: flex_gemm(
+                torch.mm,
+                (a, b),
+                torch.relu,
+                kernel_options={**FLYDSL, "config": constraints},
+            ),
+            a,
+            b,
+        )
+        self.assertIn("'tile_m': 32, 'tile_n': 64", code)
+        self.assertNotIn("'tile_m': 16", code)
+
+    @parametrize(
+        "constraints, error",
+        (
+            ({"tile_q": 64}, "unknown GemmConfig fields"),
+            (
+                {"tile_m": 48, "tile_n": 256, "stages": 9},
+                "no supported FlyDSL GemmConfig",
+            ),
+        ),
+    )
+    def test_config_constraints_errors(self, constraints, error):
+        a, b = self.operands()
+        with self.assertRaisesRegex(Exception, error):
+            self.compile(
+                lambda a, b: flex_gemm(
+                    torch.mm,
+                    (a, b),
+                    torch.relu,
+                    kernel_options={**FLYDSL, "config": constraints},
+                ),
+                a,
+                b,
+            )
+
+    def batched_operands(self, batch=3, m=200, n=384, k=256, transpose_b=False):
+        a = torch.randn(batch, m, k, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(batch, k, n, device="cuda", dtype=torch.bfloat16)
+        if transpose_b:
+            b = b.transpose(1, 2).contiguous().transpose(1, 2)
+        return a, b
+
+    @parametrize("transpose_b", (False, True))
+    def test_bmm_pointwise(self, transpose_b):
+        a, b = self.batched_operands(transpose_b=transpose_b)
+        self.compileAndCompare(
+            lambda a, b: flex_gemm(torch.bmm, (a, b), F.gelu, kernel_options=FLYDSL),
+            a,
+            b,
+        )
+
+    @parametrize("bias_shape", ("full", "row"))
+    def test_baddbmm(self, bias_shape):
+        a, b = self.batched_operands()
+        shape = (3, 200, 384) if bias_shape == "full" else (384,)
+        bias = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+        self.compileAndCompare(
+            lambda bias, a, b: flex_gemm(
+                torch.baddbmm,
+                (bias, a, b),
+                torch.relu,
+                gemm_kwargs={"beta": 0.5, "alpha": 2.0},
+                kernel_options=FLYDSL,
+            ),
+            bias,
+            a,
+            b,
+            atol=6e-2,
+        )
+
+    def test_bmm_captures_and_reductions(self):
+        a, b = self.batched_operands()
+        scale = torch.randn(3, 1, 384, device="cuda", dtype=torch.bfloat16)
+        self.compileAndCompare(
+            lambda a, b, scale: flex_gemm(
+                torch.bmm,
+                (a, b),
+                lambda acc: (
+                    (acc * scale).relu(),
+                    acc.float().view(3, 200, -1, 32).sum(-1),
+                    acc.to(torch.float8_e4m3fn),
+                ),
+                kernel_options=FLYDSL,
+            ),
+            a,
+            b,
+            scale,
+            atol=0.5,
+        )
+
+    def compileDynamic(self, fn, make_args, shapes, dynamic_dims):
+        """Compile ``fn`` once with ``dynamic_dims`` (per arg) marked dynamic and
+        check it on every shape in ``shapes`` without recompiling."""
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for i, shape in enumerate(shapes):
+            args = make_args(*shape)
+            for arg, dims in zip(args, dynamic_dims):
+                for dim in dims:
+                    torch._dynamo.mark_dynamic(arg, dim)
+            if i == 0:
+                actual, (code,) = run_and_get_code(compiled, *args)
+                self.assertSingleFusedTemplate(code)
+            else:
+                actual = compiled(*args)
+            torch.testing.assert_close(actual, fn(*args), atol=5e-2, rtol=3e-2)
+        self.assertEqual(counter.frame_count, 1)
+        return code
+
+    def test_dynamic_m_and_k(self):
+        def make_args(m, k):
+            a, b = self.operands(m, 384, k)
+            row = torch.randn(m, 1, device="cuda", dtype=torch.bfloat16)
+            tile = torch.randn(m, 384, device="cuda", dtype=torch.bfloat16)
+            return a, b, row, tile
+
+        code = self.compileDynamic(
+            lambda a, b, row, tile: flex_gemm(
+                torch.mm,
+                (a, b),
+                lambda acc: (
+                    (acc * row + tile).relu(),
+                    acc.float().view(acc.shape[0], -1, 32).amax(-1),
+                ),
+                kernel_options=FLYDSL,
+            ),
+            make_args,
+            [(512, 256), (300, 320), (1000, 512), (17, 64)],
+            [(0, 1), (0,), (0,), (0,)],
+        )
+        self.assertIn("epi_m = t.m", code)
+
+    def test_dynamic_bmm(self):
+        def make_args(batch, m):
+            a, b = self.batched_operands(batch, m)
+            scale = torch.randn(batch, 1, 384, device="cuda", dtype=torch.bfloat16)
+            return a, b, scale
+
+        code = self.compileDynamic(
+            lambda a, b, scale: flex_gemm(
+                torch.bmm,
+                (a, b),
+                lambda acc: (acc * scale).relu(),
+                kernel_options=FLYDSL,
+            ),
+            make_args,
+            [(3, 200), (5, 64), (2, 333)],
+            [(0, 1), (0,), (0,)],
+        )
+        self.assertIn("epi_batches = t.batches", code)
+
+    @parametrize("group", (2, 4, 8))
+    def test_row_groups(self, group):
+        a, b = self.operands()
+
+        def epilogue(acc):
+            groups = acc.float().view(-1, group, acc.shape[1])
+            centered = groups - groups.sum(1, keepdim=True)
+            return centered.view(acc.shape).to(torch.bfloat16), groups.amax(1)
+
+        self.compileAndCompare(
+            lambda a, b: flex_gemm(torch.mm, (a, b), epilogue, kernel_options=FLYDSL),
+            a,
+            b,
+            atol=0.5,
+        )
+
+    def test_bmm_row_groups(self):
+        a, b = self.batched_operands(m=192)
+        self.compileAndCompare(
+            lambda a, b: flex_gemm(
+                torch.bmm,
+                (a, b),
+                lambda acc: (acc.relu(), acc.float().view(3, -1, 4, 384).sum(2)),
+                kernel_options=FLYDSL,
+            ),
+            a,
+            b,
+            atol=0.5,
+        )
+
+    def test_dynamic_row_groups(self):
+        code = self.compileDynamic(
+            lambda a, b: flex_gemm(
+                torch.mm,
+                (a, b),
+                lambda acc: (acc.relu(), acc.float().view(-1, 8, acc.shape[1]).amax(1)),
+                kernel_options=FLYDSL,
+            ),
+            lambda m: self.operands(m),
+            [(512,), (64,), (1000,)],
+            [(0,), ()],
+        )
+        self.assertIn("epi_rgrp", code)
+
+    def grouped_operands(self, seqlens, total_m=None, n=384, k=256):
+        total_m = total_m or sum(seqlens)
+        x = torch.randn(total_m, k, device="cuda", dtype=torch.bfloat16)
+        w = torch.randn(len(seqlens), k, n, device="cuda", dtype=torch.bfloat16)
+        offs = torch.tensor(
+            list(itertools.accumulate(seqlens)), device="cuda", dtype=torch.int32
+        )
+        return x, w, offs
+
+    def compileGroupedAndCompare(self, epilogue, x, w, offs, *captures, atol=5e-2):
+        fn = lambda x, w, offs, *captures: flex_gemm(  # noqa: E731
+            F.grouped_mm,
+            (x, w),
+            lambda acc: epilogue(acc, *captures),
+            gemm_kwargs={"offs": offs},
+            kernel_options=FLYDSL,
+        )
+        actual, code = self.compile(fn, x, w, offs, *captures)
+        self.assertSingleFusedTemplate(code)
+        expected = fn(x, w, offs, *captures)
+        valid = offs[-1].item()
+        for result, reference in zip(
+            pytree.tree_leaves(actual), pytree.tree_leaves(expected), strict=True
+        ):
+            torch.testing.assert_close(
+                result[:valid], reference[:valid], atol=atol, rtol=3e-2
+            )
+        return code
+
+    @parametrize(
+        "seqlens, total_m",
+        (
+            ((200, 0, 130, 182), None),
+            ((256, 96, 0, 32), 512),
+            ((1,) * 7 + (300,), None),
+        ),
+        name_fn=lambda seqlens, total_m: "tail" if total_m else f"groups{len(seqlens)}",
+    )
+    def test_grouped_mm(self, seqlens, total_m):
+        x, w, offs = self.grouped_operands(seqlens, total_m)
+        self.compileGroupedAndCompare(F.silu, x, w, offs)
+
+    @parametrize("seqlens", ((200, 0, 130, 182), (1, 33, 7, 500)))
+    def test_grouped_mm_varlen_k(self, seqlens):
+        total_k = sum(seqlens)
+        x = torch.randn(total_k, 256, device="cuda", dtype=torch.bfloat16)
+        dy = torch.randn(total_k, 384, device="cuda", dtype=torch.bfloat16)
+        offs = torch.tensor(
+            list(itertools.accumulate(seqlens)), device="cuda", dtype=torch.int32
+        )
+        scale = torch.randn(len(seqlens), 1, 384, device="cuda", dtype=torch.bfloat16)
+        self.compileAndCompare(
+            lambda x, dy, offs, scale: flex_gemm(
+                F.grouped_mm,
+                (x.t(), dy),
+                lambda acc: (
+                    acc * scale,
+                    acc.float().view(len(seqlens), 256, -1, 32).sum(-1),
+                    acc.to(torch.float8_e4m3fn),
+                ),
+                gemm_kwargs={"offs": offs},
+                kernel_options=FLYDSL,
+            ),
+            x,
+            dy,
+            offs,
+            scale,
+            atol=2.0,
+        )
+
+    def test_dynamic_grouped_mm(self):
+        code = self.compileDynamic(
+            lambda x, w, offs: flex_gemm(
+                F.grouped_mm,
+                (x, w),
+                lambda acc: (
+                    acc.relu(),
+                    acc.float().view(acc.shape[0], -1, 32).sum(-1),
+                ),
+                gemm_kwargs={"offs": offs},
+                kernel_options=FLYDSL,
+            ),
+            lambda *seqlens: self.grouped_operands(seqlens),
+            [(200, 0, 130, 182), (64, 64, 1, 7), (500, 3, 3, 700)],
+            [(0,), (), ()],
+        )
+        self.assertIn("epi_m = t.m", code)
+
+    def test_grouped_mm_captures_and_reductions(self):
+        x, w, offs = self.grouped_operands((201, 0, 129, 182))
+        row = torch.randn(x.shape[0], 1, device="cuda", dtype=torch.bfloat16)
+        col = torch.randn(384, device="cuda", dtype=torch.bfloat16)
+        self.compileGroupedAndCompare(
+            lambda acc, row, col: (
+                (acc * row + col).relu(),
+                acc.float().view(acc.shape[0], -1, 32).amax(-1),
+                acc.to(torch.float8_e4m3fn).view(torch.uint8),
+            ),
+            x,
+            w,
+            offs,
+            row,
+            col,
+            atol=1.0,
+        )
+
+    def test_dynamic_n_falls_back(self):
+        a, b = self.operands()
+        torch._dynamo.mark_dynamic(b, 1)
+        torch._dynamo.reset()
+        fn = lambda a, b: flex_gemm(  # noqa: E731
+            torch.mm, (a, b), torch.relu, kernel_options=FLYDSL
+        )
+        actual, (code,) = run_and_get_code(
+            torch.compile(fn, backend="inductor", fullgraph=True), a, b
+        )
+        self.assertNotIn("flydsl_", code)
+        torch.testing.assert_close(actual, fn(a, b), atol=3e-2, rtol=3e-2)
 
     @parametrize("op", ("tanh", "sinh", "atan", "erf"))
     def test_transcendentals(self, op):
