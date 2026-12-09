@@ -440,7 +440,8 @@ class EpilogueTile:
 
     ``frag`` holds ``num_vectors * vec`` output-dtype values; element
     ``v * vec + j`` is at row ``row(v)`` and column ``col + j``. A thread's
-    vectors all share the same columns.
+    vectors all share the same columns. Store threads of a workgroup with
+    more of them than the tile has rows hold no values; their rows are ``m``.
     """
 
     frag: Any
@@ -457,9 +458,11 @@ class EpilogueTile:
     out: Any
     partition_output: Any
     args: Any
+    tile_m: int
 
     def row(self, v):
-        return self.row_base + fx.get_scalar(self.rows[v])
+        row = fx.get_scalar(self.rows[v])
+        return (row < self.tile_m).select(self.row_base + row, self.m)
 
     @property
     def col(self):
@@ -502,6 +505,7 @@ def make_epilogue_tile(
         out=out,
         partition_output=partition_output,
         args=args,
+        tile_m=tile_shape[0],
     )
 
 
