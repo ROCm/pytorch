@@ -233,6 +233,8 @@ class _FlyCode:
             prelude.append(f"epi_cgrp = epi_col // {self.group}")
         else:
             prelude.append("epi_cgrp = epi_col")
+        if self.group > self.vec:
+            prelude.append(f"epi_crem = epi_col % {self.group}")
         buffers = [
             f"{name} = t.args[{index}]"
             if tile
@@ -528,6 +530,7 @@ class _FlyOps(DefaultHandler):
 
 _ROW = sympy_index_symbol("epi_row")
 _CGRP = sympy_index_symbol("epi_cgrp")
+_CREM = sympy_index_symbol("epi_crem")
 
 
 class _FlyEpilogueOps(_EpilogueOps):
@@ -555,18 +558,26 @@ class _FlyEpilogueOps(_EpilogueOps):
     def lanes(self, domain: Any) -> int:
         grouping = self.epilogue.grouping
         if domain is grouping.reduced:
-            return self.code.vec // grouping.group
+            return max(self.code.vec // grouping.group, 1)
         return self.code.vec
+
+    @property
+    def wide(self) -> bool:
+        """Whether a group spans the vectors of several adjacent threads."""
+        return self.epilogue.grouping.group > self.code.vec
 
     def lane_subs(self) -> dict[sympy.Symbol, sympy.Expr]:
         grouping = self.epilogue.grouping
         g, lane, domain = grouping.group, self.lane, self.current
+        # A wide group's threads start at epi_crem within it, a narrow
+        # group's lanes at multiples of g within the thread's vector.
+        first = _CREM + lane if self.wide else sympy.Integer(lane % g)
         if domain is grouping.tile:
             tm, tn = domain.ranges
-            return {tm: _ROW, tn: g * _CGRP + lane}
+            return {tm: _ROW, tn: g * (_CGRP + lane // g) + first}
         if domain is grouping.full:
             fm, fg, fr = domain.ranges
-            return {fm: _ROW, fg: _CGRP + lane // g, fr: sympy.Integer(lane % g)}
+            return {fm: _ROW, fg: _CGRP + lane // g, fr: first}
         rm, rg = domain.ranges
         return {rm: _ROW, rg: _CGRP + lane}
 
@@ -589,11 +600,12 @@ class _FlyEpilogueOps(_EpilogueOps):
         grouping = self.epilogue.grouping
         m, n = (int(s) for s in self.epilogue.acc_layout.size)
         g = grouping.group
-        if self.current is grouping.reduced:
-            col = f"(epi_cgrp + {self.lane}) * {g}"
-        else:
-            col = f"epi_cgrp * {g} + {self.lane}"
-        return f"((epi_row < {m}) & ({col} < {n}))"
+        if self.current is not grouping.reduced:
+            return f"((epi_row < {m}) & (epi_col + {self.lane} < {n}))"
+        if self.wide:
+            # The group's first thread stores what its threads reduced.
+            return f"((epi_row < {m}) & (epi_col < {n}) & (epi_crem == 0))"
+        return f"((epi_row < {m}) & ((epi_cgrp + {self.lane}) * {g} < {n}))"
 
     # Hooks of _EpilogueOps.
 
@@ -651,6 +663,11 @@ class _FlyEpilogueOps(_EpilogueOps):
         reduced = grouping.reduced
         if grouping.axis != 1:
             raise _reject("the GEMM result is read on the reduced tile")
+        if self.wide:
+            raise _reject(
+                "the GEMM result is read on the reduced tile of a group wider "
+                "than a thread's vector"
+            )
         rm, rg = reduced.ranges
         group_start = epilogue.acc_layout.make_indexer()([rm, rg * grouping.group])
         lane = reduced.simplify(sympy.expand(index - group_start))
@@ -707,12 +724,15 @@ class _FlyEpilogueOps(_EpilogueOps):
         ):
             raise _reject(f"reduction {name} does not reduce one group of the tile")
         g = grouping.group
+        vec = self.code.vec
         groups = []
         saved = self.lane
         with self.in_domain(full):
-            for group in range(self.code.vec // g):
+            # A wide group's lanes in this thread are all of its vector.
+            lanes = min(g, vec)
+            for group in range(vec // lanes):
                 result = None
-                for lane in range(group * g, (group + 1) * g):
+                for lane in range(group * lanes, (group + 1) * lanes):
                     self.lane = lane
                     value = self.materialize(reduction.inner_fn(index, rindex))
                     value = self.fly.cast(value, self.compute_dtype(reduction.dtype))
@@ -721,12 +741,32 @@ class _FlyEpilogueOps(_EpilogueOps):
                         if result is None
                         else self.fly.combine(reduction.reduction_type, result, value)
                     )
+                if self.wide:
+                    result = self.butterfly(reduction.reduction_type, result, g // vec)
                 groups.append(result)
         self.lane = saved
         with self.in_domain(grouping.reduced):
             groups = [self.round_to(value, reduction.dtype, ()) for value in groups]
         self.reduced_values[name] = groups
         return groups
+
+    def butterfly(self, reduction_type: str, value: _Var, threads: int) -> _Var:
+        """Combine a value across a group's adjacent threads, in each of them."""
+        fly = self.fly
+        shuffled = fly.cast(value, torch.int32) if value.dtype is torch.bool else value
+        offset = 1
+        while offset < threads:
+            other = self.code.emit(
+                f"{shuffled}.shuffle_xor({offset}, 64)", shuffled.dtype
+            )
+            if value.dtype is torch.bool:
+                other = fly.cast(other, torch.bool)
+            value = fly.combine(reduction_type, value, other)
+            shuffled = (
+                fly.cast(value, torch.int32) if value.dtype is torch.bool else value
+            )
+            offset *= 2
+        return value
 
     def materialize(self, value: Any) -> Any:
         while isinstance(value, OpsValue):
@@ -823,7 +863,7 @@ class _FlyEpilogueOps(_EpilogueOps):
             offsets.append(int(offset))
         # The thread's column group starts at a multiple of vec // g.
         try:
-            poly = sympy.Poly(indices[0], _ROW, _CGRP)
+            poly = sympy.Poly(indices[0], _ROW, _CGRP, _CREM)
         except sympy.PolynomialError:
             return None
         if poly.total_degree() > 1 or not all(
@@ -832,11 +872,13 @@ class _FlyEpilogueOps(_EpilogueOps):
             return None
         row = int(poly.coeff_monomial(_ROW))
         cgrp = int(poly.coeff_monomial(_CGRP)) * max(vec // g, 1)
+        # A wide group's threads start at multiples of vec within it.
+        crem = int(poly.coeff_monomial(_CREM)) * vec
         const = int(poly.coeff_monomial(1))
         itemsize = 1 if dtype is torch.bool else dtype.itemsize
         chunk = 16 // itemsize
         while chunk > 1 and chunk * itemsize >= 4:
-            if row % chunk == 0 and cgrp % chunk == 0 and const % chunk == 0:
+            if all(c % chunk == 0 for c in (row, cgrp, crem, const)):
                 groups: dict[int, list[int | None]] = {}
                 for lane, offset in enumerate(offsets):
                     slots = groups.setdefault(offset // chunk, [None] * chunk)
@@ -1069,8 +1111,12 @@ def _flydsl_rejection(plan: EpiloguePlan) -> str | None:
         return "addmm alpha must be 1"
     if plan.grouping.axis != 1 and plan.grouping.group != 1:
         return "FlyDSL epilogues group columns only"
-    if plan.grouping.group > MAX_VEC:
-        return f"groups larger than {MAX_VEC} columns are not supported yet"
+    group = plan.grouping.group
+    if group > MAX_VEC and (group & (group - 1) or group > 64 * MAX_VEC):
+        return (
+            f"groups wider than {MAX_VEC} columns must be a power of two of at "
+            f"most {64 * MAX_VEC} columns, got {group}"
+        )
     for size in (plan.m, plan.n, plan.k):
         if not isinstance(sizevars.simplify(size), sympy.Integer):
             return "FlyDSL FlexGEMM needs static shapes"
@@ -1119,6 +1165,12 @@ def _flydsl_configs(plan: EpiloguePlan, autotune: bool) -> list[dict[str, Any]]:
         configs = get_flydsl_mm_template_kwargs(
             layout, mat1, mat2, True, True, mxfp_format=mxfp_format
         )
+    group = plan.grouping.group if plan.grouping.axis == 1 else 1
+    configs = [
+        c
+        for c in configs
+        if (vec := _vec_size(plan, c)) is not None and _fits_groups(vec, group, c)
+    ]
     configs.sort(key=functools.partial(_config_rank, plan))
     return configs if autotune else configs[:FLYDSL_DEFAULT_CHOICES]
 
@@ -1145,6 +1197,18 @@ def _config_rank(plan: EpiloguePlan, c: dict[str, Any]) -> tuple[Any, ...]:
 
 
 FLYDSL_DEFAULT_CHOICES = 4
+
+
+def _fits_groups(vec: int, group: int, kwargs: dict[str, Any]) -> bool:
+    """Whether a thread's vectors line up with the column groups.
+
+    A group no wider than a vector lies within it; a wider one spans the
+    vectors of adjacent threads of one store row and wave.
+    """
+    if group <= vec:
+        return vec % group == 0
+    store_n = kwargs["TILE_N"] // (2 if kwargs["USE_HALF_TILE_INTERLEAVED"] else 1)
+    return group % vec == 0 and store_n % group == 0 and group // vec <= 64
 
 
 def _vec_size(plan: EpiloguePlan, kwargs: dict[str, Any]) -> int | None:
@@ -1215,7 +1279,7 @@ def _lower(
     input_nodes = [*plan.main_inputs, *epilogue_inputs]
     for kwargs in configs:
         vec = _vec_size(plan, kwargs)
-        if vec is None or vec % epilogue.grouping.group:
+        if vec is None or not _fits_groups(vec, epilogue.grouping.group, kwargs):
             continue
         if vec not in sources:
             tile_args: OrderedSet[int] = OrderedSet()
