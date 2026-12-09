@@ -518,6 +518,40 @@ def validate_triton_scaled_mm(
         )
 
 
+# MX data dtypes the gfx950 FlyDSL GEMM multiplies with e8m0 1x32 scales.
+FLYDSL_MX_SCALED_MM_DTYPES = (torch.float8_e4m3fn, torch.float4_e2m1fn_x2)
+
+
+def validate_flydsl_scaled_mm(
+    mat_a: torch.Tensor,
+    mat_b: torch.Tensor,
+    scale_a: Sequence[torch.Tensor],
+    scale_b: Sequence[torch.Tensor],
+    recipe_a: Sequence[int],
+    recipe_b: Sequence[int],
+    swizzle_a: Sequence[int],
+    swizzle_b: Sequence[int],
+) -> None:
+    """Validate scaled-mm operands for the gfx950 FlyDSL MXFP GEMM."""
+    if tuple(recipe_a) != (_MX_BLOCKWISE,) or tuple(recipe_b) != (_MX_BLOCKWISE,):
+        raise NotImplementedError(
+            "FLYDSL FlexGEMM scaled-mm requires BlockWise1x32 MX recipes"
+        )
+    if mat_a.dtype not in FLYDSL_MX_SCALED_MM_DTYPES:
+        raise NotImplementedError(
+            "FLYDSL FlexGEMM MX scaled-mm requires float8_e4m3fn or "
+            "float4_e2m1fn_x2 data"
+        )
+    _validate_triton_mx_scaled_mm(mat_a, mat_b, scale_a, scale_b, swizzle_a, swizzle_b)
+
+
+_SCALED_MM_VALIDATORS: dict[str, Callable[..., None]] = {
+    "QUACK": validate_scaled_mm,
+    "TRITON": validate_triton_scaled_mm,
+    "FLYDSL": validate_flydsl_scaled_mm,
+}
+
+
 def flex_gemm_scaled_mm(
     gemm_args: tuple[Any, ...],
     epilogue_fn: Callable[[Any], Any],
@@ -526,9 +560,9 @@ def flex_gemm_scaled_mm(
 ) -> Any:
     """Normalize the public scaled-mm call; QUACK never falls back unfused."""
     backend = kernel_options.get("backend", "TRITON")
-    if backend not in ("QUACK", "TRITON"):
+    if backend not in _SCALED_MM_VALIDATORS:
         raise NotImplementedError(
-            "FlexGEMM F.scaled_mm requires backend='QUACK' or backend='TRITON'"
+            "FlexGEMM F.scaled_mm requires backend='QUACK', 'TRITON' or 'FLYDSL'"
         )
     if len(gemm_args) != 4:
         raise RuntimeError(
@@ -579,7 +613,7 @@ def flex_gemm_scaled_mm(
         raise RuntimeError(
             f"unsupported FlexGEMM F.scaled_mm options: {sorted(options)}"
         )
-    validate = validate_scaled_mm if backend == "QUACK" else validate_triton_scaled_mm
+    validate = _SCALED_MM_VALIDATORS[backend]
     validate(mat_a, mat_b, scale_a, scale_b, recipe_a, recipe_b, swizzle_a, swizzle_b)
     scale_a_end = 2 + len(scale_a)
     flat_gemm_args = (mat_a, mat_b, *scale_a, *scale_b)

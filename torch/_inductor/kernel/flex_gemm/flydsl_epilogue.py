@@ -600,11 +600,6 @@ class _FlyOps(DefaultHandler):
     def bitwise_right_shift(self, a: _Var, b: _Var) -> _Var:
         return self._bitwise(a, b, ">>")
 
-    def bitwise_not(self, a: _Var) -> _Var:
-        if a.dtype is torch.bool:
-            return self.logical_not(a)
-        return self.emit(f"(~{a})", a.dtype)
-
     def and_(self, a: _Var, b: _Var) -> _Var:
         return self.bitwise_and(a, b)
 
@@ -1215,10 +1210,18 @@ class _FlyEpilogueGen(_FlyEpilogueOps):
         return self.code.render()
 
 
+# FlexGEMM MX data formats and the FlyDSL GEMM's names for them.
+_MXFP_FORMATS = {"e4m3": "mxfp8", "e2m1": "mxfp4"}
+
+
 def _flydsl_rejection(plan: EpiloguePlan) -> str | None:
     sizevars = V.graph.sizevars
     if plan.mx is None and plan.acc_dtype not in (torch.bfloat16, torch.float16):
         return f"the FlyDSL GEMM does not support {plan.acc_dtype} operands"
+    if plan.mx is not None and plan.mx.format not in _MXFP_FORMATS:
+        return f"the FlyDSL GEMM does not support {plan.mx.format} MX operands"
+    if plan.mx is not None and plan.acc_dtype not in (torch.bfloat16, torch.float16):
+        return f"the FlyDSL MX GEMM does not output {plan.acc_dtype}"
     if plan.alpha != 1:
         return "addmm alpha must be 1"
     if plan.grouping.axis != 1 and plan.grouping.group != 1:
@@ -1259,24 +1262,25 @@ def _flydsl_rejection(plan: EpiloguePlan) -> str | None:
 
 
 def _flydsl_configs(plan: EpiloguePlan, autotune: bool) -> list[dict[str, Any]]:
-    from ..mm import get_flydsl_mm_template_kwargs
+    from ..mm import get_flydsl_mm_template_kwargs, get_flydsl_mxfp_template_kwargs
 
-    mat1, mat2 = plan.main_inputs[:2]
     layout = ir.FixedLayout(
         plan.device, plan.acc_dtype, [plan.m, plan.n], [plan.n, sympy.S.One]
     )
-    mxfp_format = None
-    if plan.mx is not None:
-        mxfp_format = "mxfp4" if plan.mx.pack == 2 else "mxfp8"
     with config.patch(
         max_autotune=True,
         max_autotune_gemm_backends="FLYDSL",
         max_autotune_gemm_search_space="DEFAULT",
         flydsl_enable_autotuning=True,
     ):
-        configs = get_flydsl_mm_template_kwargs(
-            layout, mat1, mat2, True, True, mxfp_format=mxfp_format
-        )
+        if plan.mx is None:
+            configs = get_flydsl_mm_template_kwargs(
+                layout, *plan.main_inputs[:2], True, True
+            )
+        else:
+            configs = get_flydsl_mxfp_template_kwargs(
+                _MXFP_FORMATS[plan.mx.format], layout, *plan.main_inputs
+            )
     group = plan.grouping.group if plan.grouping.axis == 1 else 1
     configs = [
         c
