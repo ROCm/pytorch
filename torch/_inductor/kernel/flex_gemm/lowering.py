@@ -149,7 +149,7 @@ TRITON_FLEX_GEMM_DTYPES = {
 # fastest unfused config is often a poor fit once the epilogue is inside it.
 TRITON_FLEX_GEMM_FUSED_CHOICES = 8
 TRITON_FLEX_GEMM_OPTIONS = OrderedSet(["backend", "autotune"])
-FLYDSL_FLEX_GEMM_OPTIONS = OrderedSet(["backend", "autotune"])
+FLYDSL_FLEX_GEMM_OPTIONS = OrderedSet(["backend", "autotune", "fast_math"])
 
 
 def _has_triton_fp8_support() -> bool:
@@ -1348,13 +1348,16 @@ def lower_flydsl_flex_gemm_or_fallback(body_gemm_op, subgraph, args, kernel_opti
     autotune = kernel_options.get("autotune", False)
     if not isinstance(autotune, bool):
         raise NotImplementedError("FLYDSL FlexGEMM autotune must be a bool")
+    fast_math = kernel_options.get("fast_math", False)
+    if not isinstance(fast_math, bool):
+        raise NotImplementedError("FlexGEMM fast_math kernel option must be bool")
     from .flydsl_epilogue import flydsl_unavailable_reason, lower_flydsl_flex_gemm
 
     args = list(args)
     lowered = flydsl_unavailable_reason(args)
     if lowered is None:
         lowered = lower_flydsl_flex_gemm(
-            body_gemm_op, subgraph, args, autotune=autotune
+            body_gemm_op, subgraph, args, autotune=autotune, fast_math=fast_math
         )
     if not isinstance(lowered, str):
         return lowered

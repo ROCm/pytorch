@@ -16,6 +16,7 @@ checked against the tile domains before any kernel is built.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import hashlib
@@ -54,7 +55,7 @@ from .triton_epilogue import (
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
 
 log = logging.getLogger(__name__)
@@ -107,6 +108,12 @@ _OCML_MATH = ("tan", "tanh", "sinh", "cosh", "asin", "acos", "atan")
 MAX_VEC = 8
 
 
+def _print_index(index: sympy.Expr) -> str:
+    from ...codegen.common import PythonPrinter
+
+    return PythonPrinter().doprint(index)
+
+
 def _is_fp8(dtype: torch.dtype) -> bool:
     return dtype.is_floating_point and dtype.itemsize == 1
 
@@ -155,6 +162,12 @@ class _FlyCode:
         self.fragments: dict[str, str] = {}
         self.post_lines: list[str] = []
         self.externs: dict[str, str] = {}
+        self.vector_views: dict[str, str] = {}
+        # Epilogue args viewed as int32 words, by the arg they view; the views
+        # follow the num_args epilogue args.
+        self.num_args = 0
+        self.word_args: dict[int, int] = {}
+        self.fast_math = False
 
     def extern(self, symbol: str, arity: int, dtype: torch.dtype) -> str:
         """A module-level handle on a scalar function of the device library."""
@@ -186,10 +199,33 @@ class _FlyCode:
         self.args[name] = (name, index, tile)
         return name
 
+    def word_vectors(self, index: int, words: int) -> str:
+        """Epilogue arg index as vectors of int32 words, for vector stores."""
+        position = self.word_args.setdefault(index, self.num_args + len(self.word_args))
+        buffer = f"epi_word{index}"
+        self.args[buffer] = (buffer, position, False)
+        name = f"{buffer}_v{words}"
+        self.vector_views[name] = f"{name} = fx.flat_divide({buffer}, ({words},))"
+        return name
+
     def fragment(self, dtype: torch.dtype) -> str:
         name = f"epi_out{len(self.fragments)}"
         self.fragments[name] = _fly_type(dtype)
         return name
+
+    @contextlib.contextmanager
+    def fast_math_scope(self, code: IndentedBuffer) -> Iterator[None]:
+        """Trace the phase with approximate functions and reciprocals.
+
+        NaNs and infinities keep their semantics, so max, min and the
+        comparisons still propagate them.
+        """
+        if not self.fast_math:
+            yield
+            return
+        code.writeline('with _epilogue_fastmath("afn,arcp,contract"):')
+        with code.indent():
+            yield
 
     def render(self) -> str:
         prelude = ["epi_col = t.col"]
@@ -204,13 +240,20 @@ class _FlyCode:
             for name, index, tile in self.args.values()
         ]
         code = IndentedBuffer()
+        header = []
+        if self.vector_views:
+            header.append("from flydsl.expr.typing import Vector as _EpiVector")
         if self.externs:
-            code.writeline("from flydsl.expr.extern import ffi as _epilogue_ffi")
-            code.writelines(self.externs.values())
-            code.writeline("")
-            code.writeline("")
+            header.append("from flydsl.expr.extern import ffi as _epilogue_ffi")
+            header.extend(self.externs.values())
+        if self.fast_math:
+            header.append(
+                "from flydsl.expr.utils.arith import fastmath as _epilogue_fastmath"
+            )
+        if header:
+            code.writelines([*header, "", ""])
         code.writeline("def epilogue_load(t):")
-        with code.indent():
+        with code.indent(), self.fast_math_scope(code):
             code.writelines(prelude)
             code.writelines(line for line in buffers if "make_buffer_tensor" in line)
             code.writelines(self.load_lines)
@@ -218,10 +261,11 @@ class _FlyCode:
         code.writeline("")
         code.writeline("")
         code.writeline("def epilogue_store(t, loaded):")
-        with code.indent():
+        with code.indent(), self.fast_math_scope(code):
             code.writeline(f"({''.join(f'{v}, ' for v in self.loaded)}) = loaded")
             code.writelines(prelude)
             code.writelines(buffers)
+            code.writelines(self.vector_views.values())
             for name, fly in self.fragments.items():
                 code.writeline(f"{name} = fx.make_fragment_like(t.frag, {fly})")
             code.writeline("for epi_v in range_constexpr(t.num_vectors):")
@@ -246,6 +290,14 @@ class _FlyOps(DefaultHandler):
             (x,) = args
             x = self.as_float(x)
             return self.emit(f"fx.math.{_UNARY_MATH[name]}({x})", x.dtype)
+        if name == "tanh" and self.code.fast_math:
+            # 1 - 2 / (1 + e^2x) on the native exp and reciprocal.
+            (x,) = args
+            x = self.as_float(x)
+            one, two = self.literal(1, x.dtype), self.literal(2, x.dtype)
+            return self.emit(
+                f"({one} - {two} / ({one} + fx.math.exp({two} * {x})))", x.dtype
+            )
         if name in _OCML_MATH:
             (x,) = args
             x = self.as_float(x)
@@ -525,11 +577,13 @@ class _FlyEpilogueOps(_EpilogueOps):
             raise AssertionError("reduced lanes span a group of columns")
         return self.lane
 
-    def print_index(self, index: sympy.Expr) -> str:
-        from ...codegen.common import PythonPrinter
-
+    def lane_index(self, index: sympy.Expr) -> sympy.Expr:
+        """The index of the current lane, in the thread's row and column group."""
         index = sympy.expand(self.current.simplify(index).xreplace(self.lane_subs()))
-        return PythonPrinter().doprint(V.graph.sizevars.simplify(index))
+        return V.graph.sizevars.simplify(index)
+
+    def print_index(self, index: sympy.Expr) -> str:
+        return _print_index(self.lane_index(index))
 
     def lane_mask(self) -> str:
         grouping = self.epilogue.grouping
@@ -710,16 +764,89 @@ class _FlyEpilogueOps(_EpilogueOps):
                 f"{value}.to({_fly_type(dtype)})"
             )
             return
-        index = self.print_index(layout.make_indexer()(coords))
+        index = self.lane_index(layout.make_indexer()(coords))
+        self.pending.append((index, value, self.lane_mask()))
+
+    def flush_stores(self, output: _Output) -> None:
+        """Store an output's lanes, in 16-byte vectors where they line up."""
+        pending, self.pending = self.pending, []
+        if not pending:
+            return
+        layout = self.output_layout(output)
+        dtype = layout.dtype
         buf = self.code.buffer(self.output_arg(output))
         extent = self.output_extent(output)
         if dtype is torch.bool:
-            stored = f"{value}.select(fx.Uint8(1), fx.Uint8(0))"
+            fly = "fx.Uint8"
+            stored = [f"{v}.select(fx.Uint8(1), fx.Uint8(0))" for _, v, _ in pending]
         else:
-            stored = f"{value}.to({_fly_type(dtype)})"
-        self.code.body_lines.append(
-            f"{buf}[{self.lane_mask()}.select({index}, {extent})] = {stored}"
-        )
+            fly = _fly_type(dtype)
+            stored = [f"{v}.to({fly})" for _, v, _ in pending]
+        chunks = self.vector_chunks([index for index, _, _ in pending], dtype)
+        if chunks is None:
+            for (index, _, mask), value in zip(pending, stored):
+                self.code.body_lines.append(
+                    f"{buf}[{mask}.select({_print_index(index)}, {extent})] = {value}"
+                )
+            return
+        chunk, groups = chunks
+        itemsize = 1 if dtype is torch.bool else dtype.itemsize
+        words = chunk * itemsize // 4
+        vbuf = self.code.word_vectors(self.output_arg(output), words)
+        words_extent = extent * itemsize // 4
+        base = _print_index(pending[0][0])
+        m, n = (int(s) for s in self.epilogue.acc_layout.size)
+        # All lanes of a thread share its row and, as N % vec == 0, its validity.
+        mask = f"((epi_row < {m}) & (epi_col < {n}))"
+        for group, lanes in groups.items():
+            values = ", ".join(stored[i] for i in lanes)
+            index = f"({base}) // {chunk}" + (f" + {group}" if group else "")
+            self.code.body_lines.append(
+                f"{vbuf}[None, {mask}.select({index}, {words_extent // words})]"
+                f".store(_EpiVector.from_elements([{values}], {fly})"
+                ".bitcast(fx.Int32))"
+            )
+
+    def vector_chunks(
+        self, indices: list[sympy.Expr], dtype: torch.dtype
+    ) -> tuple[int, dict[int, list[int]]] | None:
+        """Split lane indices into aligned runs of a vector store, if they are."""
+        m, n = (int(s) for s in self.epilogue.acc_layout.size)
+        vec, g = self.code.vec, self.epilogue.grouping.group
+        if n % vec:
+            return None
+        offsets = []
+        for index in indices:
+            offset = sympy.expand(index - indices[0])
+            if not isinstance(offset, sympy.Integer):
+                return None
+            offsets.append(int(offset))
+        # The thread's column group starts at a multiple of vec // g.
+        try:
+            poly = sympy.Poly(indices[0], _ROW, _CGRP)
+        except sympy.PolynomialError:
+            return None
+        if poly.total_degree() > 1 or not all(
+            isinstance(c, sympy.Integer) for c in poly.coeffs()
+        ):
+            return None
+        row = int(poly.coeff_monomial(_ROW))
+        cgrp = int(poly.coeff_monomial(_CGRP)) * max(vec // g, 1)
+        const = int(poly.coeff_monomial(1))
+        itemsize = 1 if dtype is torch.bool else dtype.itemsize
+        chunk = 16 // itemsize
+        while chunk > 1 and chunk * itemsize >= 4:
+            if row % chunk == 0 and cgrp % chunk == 0 and const % chunk == 0:
+                groups: dict[int, list[int | None]] = {}
+                for lane, offset in enumerate(offsets):
+                    slots = groups.setdefault(offset // chunk, [None] * chunk)
+                    if slots[offset % chunk] is not None:
+                        return None
+                    slots[offset % chunk] = lane
+                if all(None not in slots for slots in groups.values()):
+                    return chunk, groups  # type: ignore[return-value]
+            chunk //= 2
+        return None
 
     def emit_output(self, output: _Output) -> str | None:
         domain = self.epilogue.domain(output.domain)
@@ -735,6 +862,7 @@ class _FlyEpilogueOps(_EpilogueOps):
                 self.lane = lane
                 value = self.materialize(self.evaluate(output.node, domain))
                 self.store_value(output, value, layout, coords)
+            self.flush_stores(output)
         return None
 
     def emit_expanded(self, output: _Output) -> Any:
@@ -750,6 +878,7 @@ class _FlyEpilogueOps(_EpilogueOps):
                     col = tn + k * n if output.chunked else output.lanes * tn + k
                     value = self.materialize(loader([tm, col]))
                     self.store_value(output, value, layout, [tm, col])
+            self.flush_stores(output)
         return None
 
 
@@ -862,7 +991,8 @@ def _is_row_major_tile(layout: ir.Layout, m: int, n: int) -> bool:
 def _storage_extent(layout: ir.Layout) -> int:
     sizevars = V.graph.sizevars
     extent = 1 + sum(
-        (int(sizevars.optimization_hint(size)) - 1) * int(sizevars.optimization_hint(stride))
+        (int(sizevars.optimization_hint(size)) - 1)
+        * int(sizevars.optimization_hint(stride))
         for size, stride in zip(layout.size, layout.stride)
     )
     return extent + int(sizevars.optimization_hint(layout.offset))
@@ -881,11 +1011,14 @@ class _FlyEpilogueGen(_FlyEpilogueOps):
     ) -> None:
         self.plan = plan
         code = _FlyCode(vec, epilogue.grouping.group)
+        code.num_args = len(args) + 1
         arg_index = {node.get_name(): i for i, node in enumerate(args)}
         super().__init__(epilogue, code, arg_index)
         self.args = args
         self.tile_args = tile_args
         self.fragments: dict[int, str] = {}
+        # Lanes of the output being emitted: (index, value, lane mask).
+        self.pending: list[tuple[sympy.Expr, _Var, str]] = []
 
     def output_layout(self, output: _Output) -> ir.Layout:
         return self.plan.main_layout if output.target is None else output.layout
@@ -904,9 +1037,10 @@ class _FlyEpilogueGen(_FlyEpilogueOps):
         acc_dtype = epilogue.acc_dtype
         for output in epilogue.outputs:
             layout = self.output_layout(output)
+            # Without grouping the reduced lanes are the tile lanes.
             if (
                 output.lanes == 1
-                and output.domain != "reduced"
+                and (output.domain != "reduced" or epilogue.grouping.group == 1)
                 and layout.dtype == acc_dtype
                 and _is_row_major_tile(layout, m, n)
             ):
@@ -985,14 +1119,29 @@ def _flydsl_configs(plan: EpiloguePlan, autotune: bool) -> list[dict[str, Any]]:
         configs = get_flydsl_mm_template_kwargs(
             layout, mat1, mat2, True, True, mxfp_format=mxfp_format
         )
-    # Large-tile half-tile-interleaved configs first; they win on big GEMMs.
-    configs.sort(
-        key=lambda c: (
-            not c["USE_HALF_TILE_INTERLEAVED"],
-            -c["TILE_M"] * c["TILE_N"],
-        )
-    )
+    configs.sort(key=functools.partial(_config_rank, plan))
     return configs if autotune else configs[:FLYDSL_DEFAULT_CHOICES]
+
+
+def _config_rank(plan: EpiloguePlan, c: dict[str, Any]) -> tuple[Any, ...]:
+    """Rank configs by modeled time on gfx950, as measured on its default set.
+
+    A GEMM runs in rounds of one tile per CU, each taking about the tile's
+    area; among equal times larger tiles win. 256x256 tiles run best
+    half-tile-interleaved, smaller ones staged with deeper pipelines.
+    """
+    m, n = (int(V.graph.sizevars.optimization_hint(s)) for s in (plan.m, plan.n))
+    cus = torch.cuda.get_device_properties(plan.device).multi_processor_count
+    area = c["TILE_M"] * c["TILE_N"]
+    tiles = -(-m // c["TILE_M"]) * -(-n // c["TILE_N"])
+    hti = c["USE_HALF_TILE_INTERLEAVED"]
+    return (
+        -(-tiles // cus) * area,
+        -area,
+        hti != (area >= 256 * 256),
+        -c["STAGES"],
+        -c["GROUP_M"],
+    )
 
 
 FLYDSL_DEFAULT_CHOICES = 4
@@ -1020,7 +1169,12 @@ def _vec_size(plan: EpiloguePlan, kwargs: dict[str, Any]) -> int | None:
 
 
 def _lower(
-    body_gemm_op: Any, subgraph: Any, args: Sequence[Any], *, autotune: bool
+    body_gemm_op: Any,
+    subgraph: Any,
+    args: Sequence[Any],
+    *,
+    autotune: bool,
+    fast_math: bool,
 ) -> Any:
     from .lowering import flex_gemm_autotune_view_input
     from ..vendored_templates.flydsl.kernels import (
@@ -1045,7 +1199,7 @@ def _lower(
         _choose_domain(epilogue, out, use_tile=True)
 
     configs = _flydsl_configs(plan, autotune)
-    sources: dict[int, tuple[str, list[int | None]]] = {}
+    sources: dict[int, tuple[str, tuple[tuple[int, int | None, bool], ...]]] = {}
     aux_targets = plan.allocate_aux_outputs()
     for index, (_, target) in enumerate(aux_targets, start=1):
         epilogue.outputs[index].target = target
@@ -1066,16 +1220,21 @@ def _lower(
         if vec not in sources:
             tile_args: OrderedSet[int] = OrderedSet()
             gen = _FlyEpilogueGen(plan, epilogue, vec, epilogue_inputs, tile_args)
+            gen.code.fast_math = fast_math
             source = gen.generate()
-            extents: list[int | None] = []
-            for i, node in enumerate(epilogue_inputs):
-                if i in tile_args:
-                    extents.append(None)
-                else:
-                    extents.append(_storage_extent(node.get_layout()))
-            extents.append(_storage_extent(plan.main_layout))
-            sources[vec] = (source, extents)
-        source, extents = sources[vec]
+            # (viewed tensor, flat extent or None for the tensor itself, as
+            # int32 words) per epilogue arg; the main output follows the inputs.
+            layouts = [node.get_layout() for node in epilogue_inputs]
+            layouts.append(plan.main_layout)
+            epilogue_args = [
+                (i, None if i in tile_args else _storage_extent(layout), False)
+                for i, layout in enumerate(layouts)
+            ]
+            epilogue_args += [
+                (i, _storage_extent(layouts[i]), True) for i in gen.code.word_args
+            ]
+            sources[vec] = (source, tuple(epilogue_args))
+        source, epilogue_args = sources[vec]
         tag = hashlib.sha256((source + _vendored_kernel_hash()).encode()).hexdigest()[
             :16
         ]
@@ -1086,8 +1245,8 @@ def _lower(
             mutated_inputs=[target for _, target in aux_targets] or None,
             EPILOGUE_SOURCE=source,
             EPILOGUE_TAG=tag,
-            NUM_EPILOGUE_ARGS=len(epilogue_inputs) + 1,
-            EPILOGUE_ARG_EXTENTS=tuple(extents),
+            NUM_EPILOGUE_ARGS=len(epilogue_args),
+            EPILOGUE_ARGS=epilogue_args,
             EPILOGUE_BIAS=(
                 -1
                 if bias_input is None
@@ -1155,7 +1314,12 @@ def flydsl_unavailable_reason(args: Sequence[Any]) -> str | None:
 
 
 def lower_flydsl_flex_gemm(
-    body_gemm_op: Any, subgraph: Any, args: Sequence[Any], *, autotune: bool
+    body_gemm_op: Any,
+    subgraph: Any,
+    args: Sequence[Any],
+    *,
+    autotune: bool,
+    fast_math: bool = False,
 ) -> Any:
     """Lower a FLYDSL FlexGEMM with its epilogue fused.
 
@@ -1163,6 +1327,8 @@ def lower_flydsl_flex_gemm(
     nothing is added to the graph in that case.
     """
     try:
-        return _lower(body_gemm_op, subgraph, args, autotune=autotune)
+        return _lower(
+            body_gemm_op, subgraph, args, autotune=autotune, fast_math=fast_math
+        )
     except FlexGemmEpilogueUnsupported as e:
         return str(e)
