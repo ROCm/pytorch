@@ -12709,13 +12709,13 @@ class TestFlexGemmTritonFusedEpilogueDevice(TestCase):
 def _has_flydsl_gemm() -> bool:
     if torch.version.hip is None or not torch.cuda.is_available():
         return False
-    from torch._inductor.codegen.flydsl import flydsl_utils
     from torch._inductor.codegen.flydsl.flydsl_scheduling import (
         _get_flydsl_device_arch,
     )
+    from torch._inductor.kernel.flex_gemm import flydsl_kernels
 
     return (
-        flydsl_utils.runtime_available()
+        flydsl_kernels.unavailable_reason() is None
         and _get_flydsl_device_arch(torch.cuda.current_device()) == "gfx950"
     )
 
@@ -12932,7 +12932,7 @@ class TestFlexGemmFlyDSLFusedEpilogueDevice(TestCase):
             b,
         )
         self.assertSingleFusedTemplate(code)
-        self.assertIn("fastmath", code)
+        self.assertIn("with fge.fast_math():", code)
 
     def test_unsupported_epilogue_falls_back(self):
         a, b = self.operands()

@@ -1,11 +1,10 @@
 import os
-import threading
 
 from flydsl.expr import range_constexpr
 
-from torch._inductor.kernel.vendored_templates.flydsl.kernels import (
-    gemm_gfx950 as _gemm,
-)
+from flykernels.flex_gemm import epilogue_runtime as fge
+from flykernels.flex_gemm.interface import Epilogue, EpilogueArg, FlexGemm
+from flykernels.flex_gemm.plan import GemmConfig, Problem
 from torch._inductor.runtime.flydsl_cache import (
     configure_flydsl_cache_dir,
     run_cached_flydsl,
@@ -16,144 +15,15 @@ from torch._inductor.runtime.flydsl_cache import (
 
 {{EPILOGUE_SOURCE}}
 
-_gemm.register_gemm_epilogue(
-    EPILOGUE_TAG, _gemm.GemmEpilogue(epilogue_load, epilogue_store)
-)
 
-
-@flyc.jit
-def _launch(
-    out: fx.Tensor,
-    a: fx.Tensor,
-    b: fx.Tensor,
-{% if IS_MXFP %}
-    scale_a: fx.Tensor,
-    scale_b: fx.Tensor,
-{% endif %}
-    bias: fx.Tensor,
-{% for i in range(NUM_EPILOGUE_ARGS) %}
-    e{{i}}: fx.Tensor,
-{% endfor %}
-    param: _gemm.GemmGfx950Param,
-    stream: fx.Stream = fx.Stream(None),
-):
-    _gemm._launch_gemm(
-        out,
-        a,
-        b,
-        bias,
-        param,
-        stream,
-{% if IS_MXFP %}
-        scale_a,
-        scale_b,
-{% else %}
-        (),
-        (),
-{% endif %}
-        epi_args=({% for i in range(NUM_EPILOGUE_ARGS) %}e{{i}}, {% endfor %}),
-    )
-
-
-_gemm_param = None
-_gemm_param_lock = threading.Lock()
-
-
-def _inductor_tensor_arg(tensor):
-    return flyc.from_torch_tensor(tensor).mark_layout_dynamic()
-
-
-def _epilogue_arg(tensor, extent, words):
-    # Flat view from the tensor's data pointer, which the epilogue indexes
-    # with Inductor's flat offsets; None keeps the tensor as it is. The
-    # epilogue reads and writes bool and one-byte float tensors as bytes, and
-    # stores vectors through views as int32 words.
-    if tensor.dtype == torch.bool or (
-        tensor.dtype.is_floating_point and tensor.element_size() == 1
-    ):
-        tensor = tensor.view(torch.uint8)
-    if extent is None:
-        return tensor
-    flat = tensor.as_strided((extent,), (1,))
-    if not words:
-        return flat
-    num_words = extent * flat.element_size() // 4
-    return flat.view(torch.uint8)[: 4 * num_words].view(torch.int32)
-
-
-{% if IS_MXFP %}
-{{def_kernel("mat1", "mat2", "scale_a", "scale_b")}}
-{% else %}
-{{def_kernel("mat1", "mat2")}}
-{% endif %}
-    output = {{get_output()}}
-{% if IS_MXFP %}
-    mat1 = mat1.view(torch.uint8)
-    mat2 = mat2.view(torch.uint8)
-    scale_a = scale_a.view(torch.uint8)
-    scale_b = scale_b.view(torch.uint8)
-{% endif %}
-    epilogue_inputs = {{epilogue_inputs()}}
-    epilogue_tensors = (*epilogue_inputs, output)
-    epilogue_args = tuple(
-        _epilogue_arg(epilogue_tensors[index], extent, words)
-        for index, extent, words in EPILOGUE_ARGS
-    )
-    bias = epilogue_inputs[EPILOGUE_BIAS] if EPILOGUE_BIAS >= 0 else output
-
-    global _gemm_param
-    param = _gemm_param
-    if param is None:
-        with _gemm_param_lock:
-            param = _gemm_param
-            if param is None:
-                has_k_tail = _gemm.infer_has_k_tail(
-                    GEMM_K, TILE_K, STAGES, USE_HALF_TILE_INTERLEAVED
-                )
-                param = _gemm.make_gemm_param_and_validate(
-                    GEMM_M,
-                    GEMM_N,
-                    GEMM_K,
-                    {
-                        "dtype_id": GEMM_DTYPE_ID,
-                        "out_dtype_id": OUT_DTYPE_ID,
-                        "tile_m": TILE_M,
-                        "tile_n": TILE_N,
-                        "tile_k": TILE_K,
-                        "stages": STAGES,
-                        "m_waves": M_WAVES,
-                        "n_waves": N_WAVES,
-                        "group_m": GROUP_M,
-                        "use_half_tile_interleaved": USE_HALF_TILE_INTERLEAVED,
-                        "a_is_transposed": A_IS_TRANSPOSED,
-                        "b_is_transposed": B_IS_TRANSPOSED,
-                        "has_bias": EPILOGUE_BIAS >= 0,
-                        "has_k_tail": has_k_tail,
-                        "epilogue": EPILOGUE_TAG,
-                    },
-                )
-                if param is None:
-                    raise RuntimeError(
-                        f"unsupported FlyDSL GEMM shape/config: M={GEMM_M}, N={GEMM_N}, "
-                        f"K={GEMM_K}, tile=({TILE_M}, {TILE_N}, {TILE_K}), stages={STAGES}"
-                    )
-                _gemm_param = param
+def _launch(jit_func, tensors, param, stream, *, layout_key=()):
     configure_flydsl_cache_dir()
-    tensor_args = (
-        output,
-        mat1,
-        mat2,
-{% if IS_MXFP %}
-        scale_a,
-        scale_b,
-{% endif %}
-        bias,
-        *epilogue_args,
-    )
-    compile_args = tuple(_inductor_tensor_arg(arg) for arg in tensor_args) + (
-        param,
-        stream,
-    )
+
+    def compile_args():
+        return tuple(
+            flyc.from_torch_tensor(tensor).mark_layout_dynamic() for tensor in tensors
+        ) + (param, stream)
+
     flydsl_compile_only = os.environ.get("FLYDSL_COMPILE_ONLY") == "1"
     compile_only = os.environ.get("COMPILE_ONLY", "").lower() in (
         "1", "true", "yes", "on"
@@ -164,13 +34,42 @@ def _epilogue_arg(tensor, extent, words):
             "by the FlyDSL precompile path"
         )
     if flydsl_compile_only:
-        flyc.compile(_launch, *compile_args)
+        flyc.compile(jit_func, *compile_args())
     else:
         run_cached_flydsl(
-            _launch,
-            *compile_args,
+            jit_func,
             constexpr_param=param,
             compiler=flyc.compile,
-            dispatch_args=(*tensor_args, param, stream),
+            dispatch_args=(*tensors, param, stream),
+            compile_args_factory=compile_args,
+            layout_key=layout_key,
         )
-    return output
+
+
+_flex_gemm = FlexGemm(
+    Problem(**PROBLEM),
+    GemmConfig(**CONFIG),
+    epilogue=Epilogue(epilogue_load, epilogue_store, EPILOGUE_KEY),
+    epilogue_args=tuple(EpilogueArg(*arg) for arg in EPILOGUE_ARGS),
+    bias=EPILOGUE_BIAS,
+)
+
+
+{% if IS_MXFP %}
+{{def_kernel("mat1", "mat2", "scale_a", "scale_b")}}
+{% else %}
+{{def_kernel("mat1", "mat2")}}
+{% endif %}
+    output = {{get_output()}}
+    return _flex_gemm(
+        mat1,
+        mat2,
+        out=output,
+{% if IS_MXFP %}
+        scale_a=scale_a,
+        scale_b=scale_b,
+{% endif %}
+        epilogue_inputs={{epilogue_inputs()}},
+        stream=stream,
+        launch=_launch,
+    )
