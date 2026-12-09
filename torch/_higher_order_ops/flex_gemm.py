@@ -48,7 +48,7 @@ FLEX_GEMM_OP_ALIASES = {
     torch.nn.functional.grouped_mm: torch.ops.aten._grouped_mm.default,
     torch._grouped_mm: torch.ops.aten._grouped_mm.default,
 }
-_SUPPORTED_BACKENDS = {"NVGEMM", "QUACK", "TRITON"}
+_SUPPORTED_BACKENDS = {"FLYDSL", "NVGEMM", "QUACK", "TRITON"}
 
 
 _SUPPORTED_FLEX_GEMM_OP_NAMES = "/".join(
