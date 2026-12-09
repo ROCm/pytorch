@@ -1495,13 +1495,82 @@ def _repack_store_options(main: _Output) -> list[bool]:
     return [False]
 
 
-def _lower(
-    body_gemm_op: Any, subgraph: Any, args: Sequence[Any], *, autotune: bool
-) -> Any:
-    from ...lowering import empty_strided
-    from ...select_algorithm import realize_inputs
+@dataclasses.dataclass
+class EpiloguePlan:
+    """A FlexGEMM epilogue lowered on its own, ready for a fused template."""
+
+    main_inputs: list[ir.IRNode]
+    m: sympy.Expr
+    n: sympy.Expr
+    k: sympy.Expr
+    device: torch.device
+    acc_name: str
+    acc_dtype: torch.dtype
+    acc_layout: ir.Layout
+    local_buffers: dict[str, ir.Buffer]
+    captures: list[ir.IRNode]
+    # The addmm bias, also among the captures, and the realized node it reads.
+    bias: ir.IRNode | None
+    bias_input: ir.IRNode | None
+    alpha: float
+    beta: float
+    mx: _MxCall | None
+    # Main output first, then the aux outputs.
+    outputs: list[_Output]
+    aux_layouts: list[ir.Layout]
+    main_layout: ir.Layout
+    grouping: _Grouping
+    graph_outputs: Any
+
+    def epilogue(self, outputs: list[_Output]) -> FlexGemmGroupedEpilogue:
+        return FlexGemmGroupedEpilogue(
+            self.grouping,
+            self.acc_name,
+            self.acc_dtype,
+            self.acc_layout,
+            self.local_buffers,
+            OrderedSet(capture.get_name() for capture in self.captures),
+            outputs,
+            bias=self.bias,
+            alpha=self.alpha,
+            beta=self.beta,
+            main_inputs=("A", "B") if self.mx is None else ("A", "B", "SA", "SB"),
+        )
+
+    def allocate_aux_outputs(self) -> list[tuple[Any, ir.IRNode]]:
+        """The aux output buffers the template writes, as (result, target)."""
+        from ...lowering import empty_strided
+
+        aux_targets = []
+        for layout in self.aux_layouts:
+            aux = empty_strided(
+                layout.size, layout.stride, dtype=layout.dtype, device=self.device
+            )
+            aux_targets.append((aux, ir.TemplateBuffer.realize_template_input(aux)))
+        return aux_targets
+
+    def results(self, main: Any, aux_targets: list[tuple[Any, ir.IRNode]]) -> Any:
+        results = [main, *(aux for aux, _ in aux_targets)]
+        if isinstance(self.graph_outputs, (list, tuple)):
+            return type(self.graph_outputs)(results)
+        return results[0]
+
+
+def analyze_epilogue(
+    body_gemm_op: Any,
+    subgraph: Any,
+    args: Sequence[Any],
+    *,
+    allow_pointwise: bool = False,
+) -> EpiloguePlan:
+    """Lower the epilogue on its own and plan its outputs.
+
+    Plain pointwise epilogues are rejected unless ``allow_pointwise``, since
+    template epilogue fusion handles those. Raises FlexGemmEpilogueUnsupported
+    without changing the graph if the epilogue cannot be fused.
+    """
     from ...lowering import expand
-    from .lowering import flex_gemm_autotune_view_input
+    from ...select_algorithm import realize_inputs
 
     aten = torch.ops.aten
     if body_gemm_op not in (
@@ -1576,7 +1645,7 @@ def _lower(
     gm.recompile()
 
     captures: list[ir.IRNode] = []
-    bias = None
+    bias = realized_bias = None
     if bias_node is not None and beta != 0:
         realized_bias = ir.TemplateBuffer.realize_template_input(
             placeholder_args[bias_node]
@@ -1636,7 +1705,7 @@ def _lower(
         groupings.add((1, main.lanes))
         main.lanes = 1
     if not groupings:
-        if main.lanes == 1 and mx is None:
+        if main.lanes == 1 and mx is None and not allow_pointwise:
             raise _reject(
                 "the epilogue neither reduces groups nor changes the output shape"
             )
@@ -1675,48 +1744,63 @@ def _lower(
         )
         planned.append(_Output(node, "reduced", layout=layout))
         aux_layouts.append(layout)
-
-    external_names = OrderedSet(capture.get_name() for capture in captures)
-    variants: dict[bool, FlexGemmGroupedEpilogue] = {}
-    for use_tile in (False, True):
-        outs = [dataclasses.replace(out) for out in planned]
-        epilogue = FlexGemmGroupedEpilogue(
-            grouping,
-            acc_name,
-            acc_dtype,
-            acc_layout,
-            lowering.local_buffers,
-            external_names,
-            outs,
-            bias=bias,
-            alpha=alpha,
-            beta=beta,
-            main_inputs=("A", "B") if mx is None else ("A", "B", "SA", "SB"),
-        )
-        for out in outs:
-            _choose_domain(epilogue, out, use_tile=use_tile)
-        domains = [out.domain for out in outs]
-        if not use_tile or domains != [out.domain for out in variants[False].outputs]:
-            variants[use_tile] = epilogue
-    # Checks are done; from here on the call lowers to the fused template.
-    aux_targets = []
-    for index, layout in enumerate(aux_layouts, start=1):
-        aux = empty_strided(
-            layout.size, layout.stride, dtype=layout.dtype, device=device
-        )
-        target = ir.TemplateBuffer.realize_template_input(aux)
-        for epilogue in variants.values():
-            epilogue.outputs[index].target = target
-        aux_targets.append((aux, target))
     main_meta = out_fx[0].meta["val"]
-    layout = ir.FixedLayout(
+    main_layout = ir.FixedLayout(
         device,
         main_meta.dtype,
         list(main.node.get_size()),
         ir.convert_shape_to_inductor(main_meta.stride()),
     )
+    return EpiloguePlan(
+        main_inputs=list(main_inputs),
+        m=m,
+        n=n,
+        k=k,
+        device=device,
+        acc_name=acc_name,
+        acc_dtype=acc_dtype,
+        acc_layout=acc_layout,
+        local_buffers=lowering.local_buffers,
+        captures=captures,
+        bias=bias,
+        bias_input=realized_bias,
+        alpha=alpha,
+        beta=beta,
+        mx=mx,
+        outputs=planned,
+        aux_layouts=aux_layouts,
+        main_layout=main_layout,
+        grouping=grouping,
+        graph_outputs=outputs,
+    )
+
+
+def _lower(
+    body_gemm_op: Any, subgraph: Any, args: Sequence[Any], *, autotune: bool
+) -> Any:
+    from .lowering import flex_gemm_autotune_view_input
+
+    plan = analyze_epilogue(body_gemm_op, subgraph, args)
+    mat1, mat2 = plan.main_inputs[:2]
+    grouping, mx, k = plan.grouping, plan.mx, plan.k
+    group = grouping.group
+    main = plan.outputs[0]
+    variants: dict[bool, FlexGemmGroupedEpilogue] = {}
+    for use_tile in (False, True):
+        epilogue = plan.epilogue([dataclasses.replace(out) for out in plan.outputs])
+        for out in epilogue.outputs:
+            _choose_domain(epilogue, out, use_tile=use_tile)
+        domains = [out.domain for out in epilogue.outputs]
+        if not use_tile or domains != [out.domain for out in variants[False].outputs]:
+            variants[use_tile] = epilogue
+    # Checks are done; from here on the call lowers to the fused template.
+    aux_targets = plan.allocate_aux_outputs()
+    for index, (_, target) in enumerate(aux_targets, start=1):
+        for epilogue in variants.values():
+            epilogue.outputs[index].target = target
+    layout = plan.main_layout
     aux_nodes = [target for _, target in aux_targets]
-    input_nodes = [*main_inputs, *captures, *aux_nodes]
+    input_nodes = [*plan.main_inputs, *plan.captures, *aux_nodes]
     if mx is None:
         template = flex_gemm_grouped_epilogue_template
         configs = _mm_configs(mat1, mat2, grouping, autotune)
@@ -1740,7 +1824,7 @@ def _lower(
             layout=layout,
             mutated_inputs=aux_nodes or None,
             subgraphs=[epilogue],
-            call_sizes=[m, n],
+            call_sizes=[plan.m, plan.n],
             FLEX_GEMM_GROUP=group,
             FLEX_GEMM_TILE_OUTPUTS=use_tile,
             FLEX_GEMM_REPACK_STORE=repack,
@@ -1763,7 +1847,4 @@ def _lower(
         input_gen_fns=input_gen_fns or None,
         return_multi_template=False,
     )
-    results = [result, *(aux for aux, _ in aux_targets)]
-    if isinstance(outputs, (list, tuple)):
-        return type(outputs)(results)
-    return results[0]
+    return plan.results(result, aux_targets)

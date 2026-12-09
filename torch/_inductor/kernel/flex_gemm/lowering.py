@@ -149,6 +149,7 @@ TRITON_FLEX_GEMM_DTYPES = {
 # fastest unfused config is often a poor fit once the epilogue is inside it.
 TRITON_FLEX_GEMM_FUSED_CHOICES = 8
 TRITON_FLEX_GEMM_OPTIONS = OrderedSet(["backend", "autotune"])
+FLYDSL_FLEX_GEMM_OPTIONS = OrderedSet(["backend", "autotune"])
 
 
 def _has_triton_fp8_support() -> bool:
@@ -1337,6 +1338,34 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
     return (result, *ordered_aux_outs)
 
 
+def lower_flydsl_flex_gemm_or_fallback(body_gemm_op, subgraph, args, kernel_options):
+    """Fuse the epilogue into the gfx950 FlyDSL GEMM, or lower it unfused."""
+    unsupported_options = OrderedSet(kernel_options) - FLYDSL_FLEX_GEMM_OPTIONS
+    if unsupported_options:
+        raise NotImplementedError(
+            f"Unsupported FLYDSL FlexGEMM options: {unsupported_options}"
+        )
+    autotune = kernel_options.get("autotune", False)
+    if not isinstance(autotune, bool):
+        raise NotImplementedError("FLYDSL FlexGEMM autotune must be a bool")
+    from .flydsl_epilogue import flydsl_unavailable_reason, lower_flydsl_flex_gemm
+
+    args = list(args)
+    lowered = flydsl_unavailable_reason(args)
+    if lowered is None:
+        lowered = lower_flydsl_flex_gemm(
+            body_gemm_op, subgraph, args, autotune=autotune
+        )
+    if not isinstance(lowered, str):
+        return lowered
+    warning_once(
+        log,
+        "FlexGEMM FLYDSL epilogue will not be fused into the GEMM: %s",
+        lowered,
+    )
+    return process_subgraph_nodes(subgraph.graph_module, args)
+
+
 @register_lowering(flex_gemm_hop, type_promotion_kind=None)
 def flex_gemm_lowering(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
     """Dispatch FlexGEMM to ordinary Inductor lowering or the QUACK template."""
@@ -1390,6 +1419,10 @@ def flex_gemm_lowering(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
     if backend == "QUACK":
         return lower_quack_flex_gemm(
             body_gemm_op, subgraph, args, gemm_kwargs, kernel_options
+        )
+    if backend == "FLYDSL":
+        return lower_flydsl_flex_gemm_or_fallback(
+            body_gemm_op, subgraph, args, kernel_options
         )
     unsupported_options = OrderedSet(kernel_options) - TRITON_FLEX_GEMM_OPTIONS
     if unsupported_options:

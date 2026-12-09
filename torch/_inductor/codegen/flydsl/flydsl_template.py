@@ -173,7 +173,12 @@ class FlyDSLTemplateCaller(ChoiceCaller):
     def _build_description(name: str, template_kwargs: dict[str, Any] | None) -> str:
         if not template_kwargs:
             return f"FlyDSL template {name}"
-        kwargs_desc = ", ".join(f"{k}={v}" for k, v in template_kwargs.items())
+        # Multi-line kwargs are generated source, too long to describe a choice.
+        kwargs_desc = ", ".join(
+            f"{k}={v}"
+            for k, v in template_kwargs.items()
+            if not (isinstance(v, str) and "\n" in v)
+        )
         return f"FlyDSL template {name} ({kwargs_desc})"
 
     def __str__(self) -> str:
