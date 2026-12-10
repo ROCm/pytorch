@@ -1895,6 +1895,17 @@ def tlx_mode_from_env() -> Literal["allow", "force"] | None:
     return None
 
 
+# None uses the measured MI355X policy. True enables all provably safe rewrites.
+simplify_masked_index_remainder: bool | None = None if torch.version.hip else False
+
+
+def use_masked_index_remainder_default(device: torch.device) -> bool:
+    return (
+        device.type == "cuda"
+        and torch.cuda.get_device_name(device) == "AMD Instinct MI355X"
+    )
+
+
 class triton:
     """
     Config specific to codegen/triton.py

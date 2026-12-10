@@ -162,6 +162,157 @@ def reject_current_device_nodes(graph: torch.fx.Graph) -> None:
         )
 
 
+def _nonnegative_iota(index: torch.fx.Node, load: torch.fx.Node) -> bool:
+    while index.target in (aten.view.default, aten.reshape.default):
+        source = next(iter(index.args), None)
+        if not isinstance(source, torch.fx.Node):
+            return False
+        index = source
+    if index.target != prims.iota.default or not pattern_matcher.same_mutation_regions(
+        index, load
+    ):
+        return False
+    length = next(iter(index.args), None)
+    start = index.kwargs.get("start")
+    step = index.kwargs.get("step")
+    if type(length) is not int or type(start) is not int or type(step) is not int:
+        return False
+    dtype = index.kwargs.get("dtype")
+    return (
+        isinstance(dtype, torch.dtype)
+        and dtype in (torch.int32, torch.int64)
+        and start >= 0
+        and step >= 0
+        and start + max(length - 1, 0) * step <= torch.iinfo(dtype).max
+    )
+
+
+def _prefer_direct_gather(
+    load: fx.Node, index: fx.Node, value: torch.Tensor, table: torch.Tensor, period: int
+) -> bool:
+    # The measured benefit is on single-use row sums with contiguous indices.
+    if (
+        value.ndim != 2
+        or value.dtype != torch.int64
+        or period.bit_count() == 1
+        or not all(type(n) is int for n in (*value.shape, *value.stride()))
+        or not value.is_contiguous()
+        or config.cuda_backend != "triton"
+        or not config.use_masked_index_remainder_default(value.device)
+    ):
+        return False
+    if (
+        table.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+        or table.ndim != 1
+        or type(table.stride(0)) is not int
+        or table.stride(0) != 1
+        or len(load.users) != 1
+    ):
+        return False
+    consumer = next(iter(load.users))
+    if (
+        consumer.target == prims.convert_element_type.default
+        and len(consumer.users) == 1
+    ):
+        consumer = next(iter(consumer.users))
+    result = consumer.meta.get("val")
+    if (
+        consumer.target != aten.sum.dim_IntList
+        or not isinstance(result, torch.Tensor)
+        or result.dtype != torch.float32
+        or len(consumer.args) < 2
+        or consumer.args[1] not in ([-1], [1], (-1,), (1,))
+    ):
+        return False
+    rows, width = value.shape
+    if index.op == "placeholder":
+        # Narrow rows change the persistent kernel's row packing under autotuning.
+        return width >= 4096 and rows * width >= 65536
+    # A generated index can be simplified by Triton even without the rewrite.
+    # Short rows were sensitive to the launch picked by reduction autotuning.
+    return width >= 32768 and _nonnegative_iota(index, load)
+
+
+def simplify_masked_index_remainder(graph: torch.fx.Graph) -> None:
+    loads = graph.find_nodes(
+        op="call_function", target=aten._unsafe_masked_index.default
+    )
+    if not loads:
+        return
+    pattern_matcher.compute_mutation_region_ids(graph)
+    for load in loads:
+        if len(load.args) < 3:
+            continue
+        mask, indices = load.args[1:3]
+        if not isinstance(mask, torch.fx.Node) or not isinstance(
+            indices, (list, tuple)
+        ):
+            continue
+        table = load.args[0]
+        table_value = table.meta.get("val") if isinstance(table, fx.Node) else None
+        # Basic-indexed dimensions can broadcast the mask along a different axis
+        # from the index that it bounds.
+        if (
+            not isinstance(table_value, torch.Tensor)
+            or len(indices) != table_value.ndim
+            or any(i is None for i in indices)
+        ):
+            continue
+        predicates = mask.args if mask.target == aten.bitwise_and.Tensor else (mask,)
+        for dim, rem in enumerate(indices):
+            if (
+                not isinstance(rem, torch.fx.Node)
+                or rem.target != aten.remainder.Scalar
+            ):
+                continue
+            if len(rem.args) != 2:
+                continue
+            index, period = rem.args
+            if (
+                not isinstance(index, torch.fx.Node)
+                or type(period) is not int
+                or period <= 0
+            ):
+                continue
+            value = index.meta.get("val")
+            if not isinstance(value, torch.Tensor) or value.dtype not in (
+                torch.int32,
+                torch.int64,
+            ):
+                continue
+            if not all(
+                isinstance(n, torch.fx.Node)
+                and pattern_matcher.same_mutation_regions(n, load)
+                for n in (index, rem, mask, *predicates)
+            ):
+                continue
+            if period > torch.iinfo(value.dtype).max:
+                continue
+            # Only exact integer comparisons on the same SSA value prove the range.
+            bounds = [
+                (p.target, p.args[1])
+                for p in predicates
+                if isinstance(p, torch.fx.Node)
+                and len(p.args) == 2
+                and p.args[0] is index
+                and type(p.args[1]) is int
+            ]
+            if (aten.lt.Scalar, period) not in bounds:
+                continue
+            if (aten.ge.Scalar, 0) not in bounds and not _nonnegative_iota(index, load):
+                continue
+            if config.simplify_masked_index_remainder is None and (
+                len(rem.users) != 1
+                or not _prefer_direct_gather(load, index, value, table_value, period)
+            ):
+                continue
+            indices = list(indices)
+            indices[dim] = index
+            load.update_arg(2, indices)
+            if not rem.users:
+                graph.erase_node(rem)
+
+
 def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
     """
     Passes that run on after grad.  This is called once on the forwards
@@ -223,6 +374,11 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
     GraphTransformObserver(gm, "reject_current_device").apply_graph_pass(
         reject_current_device_nodes
     )
+
+    if config.simplify_masked_index_remainder is not False:
+        GraphTransformObserver(gm, "simplify_masked_index_remainder").apply_graph_pass(
+            simplify_masked_index_remainder
+        )
 
     if config.pattern_matcher:
         lazy_init()
