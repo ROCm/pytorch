@@ -92,6 +92,7 @@ from torch.testing._internal.common_cuda import (
 from torch.testing._internal.common_device_type import (
     e4m3_type,
     expectedFailureXPU,
+    instantiate_device_type_tests,
     largeTensorTest,
 )
 from torch.testing._internal.common_dtype import (
@@ -19521,6 +19522,65 @@ if RUN_TPU:
         gen = InputGen(10, "tpu")
 
     SweepInputsTpuTest.populate()
+
+
+class TestPointwiseTail(TestCase):
+    @unittest.skipUnless(TEST_WITH_ROCM, "requires ROCm")
+    @parametrize(
+        "tail,dtype,scalar,offset,enabled",
+        [
+            (1, torch.float16, False, 0, True),
+            (2, torch.float16, False, 3, True),
+            (3, torch.bfloat16, True, 0, True),
+            (511, torch.bfloat16, False, 0, True),
+            (4, torch.float16, False, 0, True),
+            (1, torch.float32, False, 0, True),
+            (1, torch.float16, False, 0, False),
+        ],
+    )
+    def test_tail_codegen(self, device, tail, dtype, scalar, offset, enabled):
+        from torch._inductor import metrics
+        from torch._inductor.runtime.hints import TRITON_MAX_BLOCK
+
+        n = (
+            torch.cuda.get_device_properties(device).multi_processor_count
+            * TRITON_MAX_BLOCK["X"]
+            + tail
+        )
+        x = torch.randn(n + offset, device=device, dtype=dtype)[offset:]
+        y = torch.randn(() if scalar else (n,), device=device, dtype=dtype)
+
+        def f(a, b):
+            return (a - b).abs()
+
+        with (
+            torch._inductor.config.patch(
+                {
+                    "triton.split_pointwise_tail": enabled,
+                    "enabled_metric_tables": "kernel_metadata",
+                    "fx_graph_cache": False,
+                }
+            ),
+            patch.object(
+                metrics.get_metric_table("kernel_metadata"), "add_row"
+            ) as record,
+        ):
+            out, sources = run_and_get_code(
+                torch.compile(f, fullgraph=True, dynamic=False), x, y
+            )
+        row = record.call_args.args[0]()
+        self.assertEqual(row["xnumel"], n)
+        self.assertEqual(row["num_load"], 2)
+        self.assertEqual(row["num_store"], 1)
+        self.assertEqual(out, f(x, y))
+        self.assertEqual(
+            "if FULL_BLOCK:" in sources[0],
+            enabled and dtype != torch.float32 and tail % 4 != 0,
+        )
+
+
+instantiate_device_type_tests(TestPointwiseTail, globals(), only_for="cuda")
+
 
 if RUN_GPU:
 

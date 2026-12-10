@@ -2024,6 +2024,9 @@ class triton:
     # this should only be disabled for debugging/testing
     autotune_pointwise = True
 
+    # Specialize complete blocks of eligible packed pointwise kernels on ROCm.
+    split_pointwise_tail = False
+
     # max autotune gemm with cublasLt
     autotune_cublasLt = True
 

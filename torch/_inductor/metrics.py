@@ -303,7 +303,14 @@ def _parse_kernel_fn_code(kernel_module_code: str) -> str:
     kernel = get_triton_kernel(mod)
     # kernel is a CachingAutotune; kernel.fn is the JITFunction;
     # kernel.fn.fn is the function being decorate by triton.jit
-    return inspect.getsource(kernel.fn.fn)
+    fn = kernel.fn.fn
+    sources = [inspect.getsource(fn)]
+    # Include local JIT helpers once, keeping the launch signature first.
+    for name in fn.__code__.co_names:
+        helper_fn = getattr(vars(mod).get(name), "fn", None)
+        if inspect.isfunction(helper_fn) and helper_fn.__module__ == fn.__module__:
+            sources.append(inspect.getsource(helper_fn))
+    return "\n".join(sources)
 
 
 def _parse_kernel_line_of_code(proper_kernel_fn_code: str) -> int:
@@ -317,7 +324,7 @@ def _parse_size_hints(kernel_module_code: str, kernel_category: str) -> str | No
     if kernel_category == "foreach":
         # foreach kernel does not have size_hints
         return None
-    m = re.search(r"size_hints=(\[[0-9, ]*\]),", kernel_module_code)
+    m = re.search(r"size_hints=(\[[0-9, ]*\]|\{[^}]*\}),", kernel_module_code)
     if not m:
         raise AssertionError("size_hints missing!")
     return m.group(1)

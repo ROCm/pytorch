@@ -49,6 +49,7 @@ from .. import config, ir, metrics, utils
 from ..async_compile import AsyncCompile
 from ..codecache import code_hash, get_path, PyCodeCache, write_atomic
 from ..debug import set_kernel_post_grad_provenance_tracing
+from ..dependencies import MemoryDep
 from ..ops_handler import DefaultHandler
 from ..runtime import triton_heuristics
 from ..runtime.benchmarking import benchmarker
@@ -3322,6 +3323,32 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         if self.cooperative_reduction:
             self.init_cooperative_reduction()
 
+        self.split_pointwise_tail = (
+            config.triton.split_pointwise_tail
+            and self.__class__ is TritonKernel
+            and triton_version_uses_attrs_dict()
+            and torch.version.hip is not None
+            and V.graph.get_current_device_or_throw().type == "cuda"
+            and not (self.fixed_config or self.is_combo_kernel or self.mutations)
+            and not (
+                config.deterministic
+                or config.batch_invariant
+                or config.coordinate_descent_tuning
+            )
+            and not self.inside_reduction
+            and [t.prefix for t in self.active_range_trees()] == ["x"]
+            and isinstance(self.features.numel, sympy.Integer)
+            and self.index_dtype == "tl.int32"
+            and not min_elem_per_thread
+            and not (config.triton.enable_host_side_tma or config.triton.use_block_ptr)
+            and all(
+                isinstance(n.node, ir.ComputedBuffer)
+                and n.node.data.__class__ is ir.Pointwise
+                for n in self.features.scheduler_nodes()
+            )
+            and self._should_split_pointwise_tail()
+        )
+
         self.codegen_range_tree()
 
         if self.cooperative_reduction:
@@ -3330,6 +3357,42 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self.has_load_with_contiguous_rdim = False
         # We track the store name since a store can be canceled later
         self.stores_with_contiguous_rdim: list[str] = []
+
+    def _should_split_pointwise_tail(self) -> bool:
+        n = self.numels["x"]
+        # Four 16-bit elements can already be accessed as a 64-bit vector.
+        if not isinstance(n, sympy.Integer) or int(n) % 4 == 0:
+            return False
+        device = DeviceProperties.create(V.graph.get_current_device_or_throw())
+        if int(n) < device.multi_processor_count * self.max_block("x"):
+            return False
+
+        # A short tail can prevent wide loads throughout a packed 16-bit kernel.
+        # Scalar reads do not constrain the width of the tensor accesses.
+        nodes = self.features.scheduler_nodes()
+        written = OrderedSet(
+            [dep.name for node in nodes for dep in node.read_writes.writes]
+        )
+        has_packed_input = False
+        for node in nodes:
+            for dep in node.read_writes.reads | node.read_writes.writes:
+                if not isinstance(dep, MemoryDep):
+                    return False
+                if dep.is_scalar():
+                    if dep.name in written:
+                        return False
+                    continue
+                if not dep.is_contiguous():
+                    return False
+                if dep.name in written:
+                    continue
+                if V.graph.try_get_buffer(dep.name) is None:
+                    return False
+                has_packed_input |= V.graph.get_dtype(dep.name) in (
+                    torch.float16,
+                    torch.bfloat16,
+                )
+        return has_packed_input
 
     def triton_tensor_ndim(self) -> int:
         return sum(int(tree.tensor_dim is not None) for tree in self.range_trees)
@@ -7304,18 +7367,38 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 )
                 @triton.jit
             """
-        code.splice(heuristics_line)
         kernel_name = name or str(Placeholder.KERNEL_NAME)
+
+        def emit_body():
+            self.codegen_static_numels(code)
+            for old, new in self.args.aliases():
+                code.writeline(f"{old} = {new}")
+            code.splice(self.body)
+
+        if self.split_pointwise_tail:
+            formals = [arg.full_name() for arg in argdefs]
+            formals.append("FULL_BLOCK: tl.constexpr")
+            code.writeline("@triton.jit")
+            code.writeline(f"def _pointwise_block({', '.join(formals)}):")
+            with code.indent():
+                emit_body()
+        code.splice(heuristics_line)
         code.writeline(
             f"def {kernel_name}({', '.join(x.full_name() for x in argdefs)}):"
         )
         with code.indent():
             if config.triton.proton_profiling:
                 code.writeline(f'pl.enter_scope("{kernel_name}")')
-            self.codegen_static_numels(code)
-            for old, new in self.args.aliases():
-                code.writeline(f"{old} = {new}")
-            code.splice(self.body)
+            if self.split_pointwise_tail:
+                args = ", ".join(arg.name for arg in argdefs)
+                code.writeline(f"if tl.program_id(0) < {self.numels['x']} // XBLOCK:")
+                with code.indent():
+                    code.writeline(f"_pointwise_block({args}, True)")
+                code.writeline("else:")
+                with code.indent():
+                    code.writeline(f"_pointwise_block({args}, False)")
+            else:
+                emit_body()
             if config.triton.proton_profiling:
                 code.writeline(f'pl.exit_scope("{kernel_name}")')
 
@@ -7777,6 +7860,13 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             )
         if self._has_constant_mask(entry):
             code.writeline(self.create_constant_mask(entry))
+        elif self.split_pointwise_tail and x == "x":
+            code.writeline("if FULL_BLOCK:")
+            with code.indent():
+                code.writeline(self.create_constant_mask(entry))
+            code.writeline("else:")
+            with code.indent():
+                code.writeline(f"{entry.mask_name()} = {entry.name} < xnumel")
         elif not (x == "x" and self.mix_order_reduction):
             # mix order reduction should generate xmask inside the loop
             code.writeline(f"{entry.mask_name()} = {entry.name} < {x}numel")
