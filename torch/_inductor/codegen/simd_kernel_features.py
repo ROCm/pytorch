@@ -18,7 +18,7 @@ from ..dependencies import Dep, extract_loop_body_with_args, MemoryDep
 from ..runtime.hints import ReductionHint
 from ..runtime.runtime_utils import next_power_of_2
 from ..scheduler import SchedulerNode
-from ..utils import cache_on_self
+from ..utils import ALIGNMENT, cache_on_self
 from ..virtualized import V
 
 
@@ -123,7 +123,8 @@ class SIMDKernelFeatures:
         self.tiling_scores = tiling_scores
 
     def with_tiling_scores(
-        self, tiling_scores: dict[str, sympy.Expr] | None
+        self,
+        tiling_scores: dict[str, sympy.Expr] | None,
     ) -> SIMDKernelFeatures:
         return SIMDKernelFeatures(
             self.node_schedule,
@@ -307,6 +308,198 @@ class SIMDKernelFeatures:
                 read_counts[read_dep.name] += 1
 
         return dict(read_counts)  # Convert defaultdict to regular dict
+
+    def _row_is_unaligned(self, dep: MemoryDep) -> bool | None:
+        # None denotes a load that does not traverse the full row.
+        if not isinstance(dep.index, sympy.Expr):
+            return None
+        if dep.size == (self.numel * self.reduction_numel,):
+            (col,) = dep.var_names
+            pitch = self.reduction_numel
+            offset = dep.index - col
+        elif dep.size == (self.numel, self.reduction_numel):
+            row, col = dep.var_names
+            pitch = dep.index.coeff(row)
+            offset = dep.index - pitch * row - col
+        else:
+            return None
+        if not isinstance(pitch, (int, sympy.Integer)) or not isinstance(
+            offset, (int, sympy.Integer)
+        ):
+            return None
+        if int(pitch) < int(self.reduction_numel):
+            return None
+        itemsize = V.graph.get_dtype(dep.name).itemsize
+        return (
+            dep.name in V.graph.unaligned_buffers
+            or int(pitch) * itemsize % ALIGNMENT != 0
+            or int(offset) * itemsize % ALIGNMENT != 0
+        )
+
+    def reuses_row_value(self) -> bool:
+        """Estimate the work saved by keeping a shared row value resident."""
+        # A byte-wide output saves little traffic when the input row needs
+        # unaligned loads. Keep the looped kernel for these narrowing epilogues.
+        for node in self.scheduler_nodes():
+            if node.is_reduction() or not any(
+                not buf.is_ordering_only() and buf.node.get_dtype().itemsize == 1
+                for buf in node.get_outputs()
+            ):
+                continue
+            if any(
+                isinstance(dep, MemoryDep)
+                and V.graph.get_dtype(dep.name).itemsize > 1
+                and self._row_is_unaligned(dep)
+                for dep in node.read_writes.reads
+            ):
+                return False
+        if self._has_shared_row_expression(extended_math=False):
+            return True
+
+        # Keep the established choice for FP16 epilogues with two-sided bounds.
+        if (
+            self.contains_op("minimum")
+            and self.contains_op("maximum")
+            and any(
+                not node.is_reduction()
+                and node._body.op_counts["minimum"]
+                and node._body.op_counts["maximum"]
+                and any(
+                    isinstance(dep, MemoryDep)
+                    and V.graph.get_dtype(dep.name) == torch.float16
+                    for dep in node.read_writes.reads
+                )
+                for node in self.scheduler_nodes()
+            )
+        ):
+            return False
+        return self._has_shared_row_expression(extended_math=True)
+
+    def _has_shared_row_expression(self, *, extended_math: bool) -> bool:
+        expensive = (
+            "sin",
+            "cos",
+            "tanh",
+            "sigmoid",
+            "erf",
+            "erfc",
+            "exp",
+            "expm1",
+            "log",
+            "log1p",
+            "atan",
+            "sqrt",
+        )
+        arithmetic = ("constant", "to_dtype", "mul", "add", "sub", "neg", "abs")
+        if extended_math:
+            expensive += (
+                "atan2",
+                "rsqrt",
+                "asinh",
+                "sinh",
+                "cosh",
+                "log2",
+                "exp2",
+                "lgamma",
+                "hypot",
+            )
+            arithmetic += (
+                "truediv",
+                "div",
+                "maximum",
+                "minimum",
+                "where",
+                "gt",
+                "ge",
+                "lt",
+                "le",
+                "eq",
+                "relu",
+                "square",
+            )
+        counts = self.op_counts()
+        width = int(self.reduction_numel)
+        padded = width != next_power_of_2(width)
+        match_math = (padded or extended_math) and any(
+            counts[op] >= 2 for op in expensive
+        )
+        if extended_math and not match_math:
+            return False
+
+        # Intern pure expressions across loop bodies. A unique MemoryDep binds
+        # each load to its index and iteration domain, including any offset.
+        ids: dict[tuple[Any, ...], int] = {}
+
+        def expressions(node: SchedulerNode) -> OrderedSet[int]:
+            reads: dict[str, list[MemoryDep]] = collections.defaultdict(list)
+            for dep in node.read_writes.reads:
+                if isinstance(dep, MemoryDep):
+                    reads[dep.name].append(dep)
+            values: dict[torch.fx.Node, int] = {}
+            loaded = OrderedSet[torch.fx.Node]()
+            costly = OrderedSet[int]()
+            for call in node._body.root_block.graph.nodes:
+                op = call.target
+                if call.op != "call_method":
+                    continue
+                args = call.args[1:]
+                if op == "load":
+                    deps = reads.get(args[0], ())
+                    if len(deps) != 1:
+                        continue
+                    dep = deps[0]
+                    if isinstance(dep.index, sympy.Expr) and dep.is_indirect():
+                        continue
+                    key = (op, dep)
+                    unaligned = self._row_is_unaligned(dep)
+                    if extended_math and unaligned is None:
+                        continue
+                    if unaligned is not None:
+                        loaded.add(call)
+                    if (
+                        not extended_math
+                        and unaligned
+                        and V.graph.get_dtype(dep.name) == torch.float32
+                    ):
+                        costly.add(ids.setdefault(key, len(ids)))
+                elif match_math and (op in expensive or op in arithmetic):
+                    if op == "to_dtype" and torch.float64 in args:
+                        continue
+                    if any(isinstance(a, torch.fx.Node) for a in call.kwargs.values()):
+                        continue
+                    if any(
+                        isinstance(a, torch.fx.Node) and a not in values for a in args
+                    ):
+                        continue
+                    if any(isinstance(a, torch.fx.Node) and a in loaded for a in args):
+                        loaded.add(call)
+                    # Distinguish a node ID from a literal integer.
+                    key = (
+                        op,
+                        tuple(sorted(call.kwargs.items())),
+                        *(
+                            ("value", values[a]) if isinstance(a, torch.fx.Node) else a
+                            for a in args
+                        ),
+                    )
+                else:
+                    continue
+                values[call] = ids.setdefault(key, len(ids))
+                if op in expensive and call in loaded:
+                    costly.add(values[call])
+            return costly
+
+        for reduction in self.reduction_nodes():
+            produced = expressions(reduction)
+            if produced and any(
+                not node.is_reduction()
+                and node.group[1][0] == self.numel * self.reduction_numel
+                and reduction.get_name() in node.ancestors
+                and not produced.isdisjoint(expressions(node))
+                for node in self.scheduler_nodes()
+            ):
+                return True
+        return False
 
     def has_non_contiguous_pw_in_reduction_kernel(self) -> bool:
         pointwise_nodes = [

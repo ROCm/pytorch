@@ -3380,6 +3380,51 @@ class TestFxGraphCacheHashing(TestCase):
         graph.output(result)
         return torch.fx.GraphModule({}, graph)
 
+    def test_rocm_cache_key_uses_graph_devices(self):
+        # Include an intermediate GPU allocation even when the graph returns CPU data.
+        graph = torch.fx.Graph()
+        value = graph.call_function(
+            torch.empty, ((4,),), {"device": torch.device("cuda:1")}
+        )
+        result = graph.call_function(
+            torch.ops.aten._to_copy.default, (value,), {"device": torch.device("cpu")}
+        )
+        graph.output(result)
+        gpu_graph = torch.fx.GraphModule({}, graph)
+        cpu_graph = torch.fx.symbolic_trace(lambda x: x + 1)
+        inputs = [torch.ones(4)]
+        with (
+            mock.patch.object(torch.version, "hip", "test"),
+            mock.patch.object(
+                torch.cuda, "get_device_name", return_value="MI355X"
+            ) as name,
+            mock.patch(
+                "torch._inductor.codecache.DeviceProperties.create",
+                return_value=("gfx950", 256),
+            ) as props,
+            mock.patch.object(
+                CacheBase,
+                "get_system",
+                return_value={"hash": "unchanged-current-device"},
+            ),
+        ):
+            self._fx_graph_cache_key(cpu_graph, inputs)
+            name.assert_not_called()
+            props.assert_not_called()
+            first = self._fx_graph_cache_key(gpu_graph, [])
+            name.assert_called_once_with(1)
+            props.assert_called_once_with(torch.device("cuda:1"))
+            name.return_value = "MI350X"
+            self.assertNotEqual(first, self._fx_graph_cache_key(gpu_graph, []))
+            name.return_value = "MI355X"
+            props.return_value = ("gfx950", 128)
+            self.assertNotEqual(first, self._fx_graph_cache_key(gpu_graph, []))
+            name.side_effect = RuntimeError("GPU runtime unavailable")
+            with self.assertRaisesRegex(
+                BypassFxGraphCache, "device properties unavailable"
+            ):
+                self._fx_graph_cache_key(gpu_graph, [])
+
     def test_cpu_thread_count_affects_cache_key(self):
         def fn(x):
             return x + 1

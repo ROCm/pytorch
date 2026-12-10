@@ -3736,9 +3736,21 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         ):
             return True
         features = self.features.with_tiling_scores(self.tiling_scores)
-        return V.choices.should_use_persistent_reduction(
-            features, self.cooperative_reduction
-        )
+        choose = V.choices.should_use_persistent_reduction
+        if choose(features, self.cooperative_reduction):
+            return True
+        if config.triton.resource_based_persistent_reductions is not False:
+            from ..choices import InductorChoices
+
+            if (
+                choose is InductorChoices.should_use_persistent_reduction
+                and not self.is_combo_kernel
+                and self.tiling.keys() == OrderedSet(["x", "r0_"])
+            ):
+                return InductorChoices.resource_based_persistent_reduction(
+                    features, self.cooperative_reduction
+                )
+        return False
 
     def want_no_x_dim(self):
         return (
