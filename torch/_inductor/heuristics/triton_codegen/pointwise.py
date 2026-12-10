@@ -15,6 +15,7 @@ from torch._inductor.heuristics.registry import (
     register_codegen_heuristic,
 )
 from torch._inductor.heuristics.triton_codegen.common import (
+    _filter_measured_configs,
     _gfx1250_max_autotune_device,
 )
 from torch._inductor.runtime.hints import TileHint, TRITON_MAX_BLOCK
@@ -148,6 +149,16 @@ def _gfx1250_pointwise_device(
     return _gfx1250_max_autotune_device(inductor_meta, triton_meta)
 
 
+# (XBLOCK, YBLOCK, num_warps), each with num_stages=1.
+_GFX1250_POINTWISE_2D = (
+    (4, 1024, 8),
+    (128, 64, 2),
+    (256, 64, 8),
+    (128, 64, 8),
+    (64, 128, 4),
+)
+
+
 @register_codegen_heuristic("pointwise", "hip", register=torch.version.hip is not None)
 class ROCmPointwiseHeuristic(PointwiseHeuristic):
     """Pointwise configs for ROCm/HIP devices.
@@ -199,6 +210,20 @@ class ROCmPointwiseHeuristic(PointwiseHeuristic):
         inductor_meta,
         triton_meta=None,
     ):
+        device = _gfx1250_pointwise_device(inductor_meta, triton_meta)
+        if device is not None:
+            configs = _filter_measured_configs(
+                [
+                    triton_config_fn(
+                        size_hints, xblock, yblock, num_warps=num_warps, num_stages=1
+                    )
+                    for xblock, yblock, num_warps in _GFX1250_POINTWISE_2D
+                ],
+                inductor_meta,
+                device.warp_size_or_default,
+            )
+            if configs:
+                return configs
         # ROCm doesn't skip autotune for SQUARE tile hints
         if not inductor_meta.get("autotune_pointwise", True) and not (
             inductor_meta.get("max_autotune")
