@@ -28,7 +28,6 @@ import functools
 import hashlib
 import itertools
 import logging
-import math
 import re
 from typing import Any, TYPE_CHECKING
 
@@ -41,8 +40,14 @@ from torch.utils._sympy.functions import FloorDiv
 from ... import config, ir
 from ...codegen.common import IndentedBuffer
 from ...codegen.flydsl.flydsl_kernel import FlyDSLTemplateKernel
+from ...codegen.flydsl.flydsl_ops import (
+    BYTE_FLOATS,
+    compute_dtype,
+    fly_type,
+    FlyDSLOps,
+    FlyDSLValue,
+)
 from ...codegen.flydsl.flydsl_template import FlyDSLTemplate
-from ...ops_handler import DefaultHandler
 from ...select_algorithm import autotune_select_algorithm
 from ...utils import flydsl_xcc_count, sympy_index_symbol
 from ...virtualized import OpsValue, V
@@ -67,47 +72,6 @@ if TYPE_CHECKING:
 
 
 log = logging.getLogger(__name__)
-
-_FLY_TYPES = {
-    torch.float64: "fx.Float64",
-    torch.float32: "fx.Float32",
-    torch.float16: "fx.Float16",
-    torch.bfloat16: "fx.BFloat16",
-    # Held as their bytes; see _BYTE_FLOATS.
-    torch.float8_e4m3fn: "fx.Uint8",
-    torch.float8_e5m2: "fx.Uint8",
-    torch.float8_e8m0fnu: "fx.Uint8",
-    torch.int64: "fx.Int64",
-    torch.int32: "fx.Int32",
-    torch.int16: "fx.Int16",
-    torch.int8: "fx.Int8",
-    torch.uint8: "fx.Uint8",
-    torch.bool: "fx.Boolean",
-}
-
-_UNARY_MATH = {
-    "exp": "exp",
-    "exp2": "exp2",
-    "expm1": "expm1",
-    "log": "log",
-    "log2": "log2",
-    "log10": "log10",
-    "log1p": "log1p",
-    "sqrt": "sqrt",
-    "rsqrt": "rsqrt",
-    "sin": "sin",
-    "cos": "cos",
-    "asinh": "asinh",
-    "acosh": "acosh",
-    "atanh": "atanh",
-    "erf": "erf",
-    "erfc": "erfc",
-    "floor": "floor",
-    "ceil": "ceil",
-    "trunc": "trunc",
-    "round": "roundeven",
-}
-
 
 # Dynamic sizes the epilogue being generated reads at runtime: expressions
 # of size symbols, by the variable that holds their value (see _FlyCode).
@@ -136,41 +100,11 @@ def _print_index(index: sympy.Expr) -> str:
     return PythonPrinter().doprint(index)
 
 
-# One-byte floats, which the epilogue holds as their bytes and converts with
-# the runtime's gfx950 OCP fp8 conversions; e8m0 only reinterprets bytes.
-_BYTE_FLOATS = {
-    torch.float8_e4m3fn: "e4m3",
-    torch.float8_e5m2: "e5m2",
-    torch.float8_e8m0fnu: None,
-}
-
-
 def _fly_type(dtype: torch.dtype) -> str:
-    fly = _FLY_TYPES.get(dtype)
+    fly = fly_type(dtype)
     if fly is None:
         raise _reject(f"FlyDSL epilogues do not support {dtype}")
     return fly
-
-
-def _compute_dtype(dtype: torch.dtype) -> torch.dtype:
-    if (
-        dtype in (torch.float16, torch.bfloat16)
-        or dtype.itemsize == 1
-        and (dtype.is_floating_point)
-    ):
-        return torch.float32
-    return dtype
-
-
-@dataclasses.dataclass(frozen=True)
-class _Var:
-    """A variable of the generated FlyDSL code and its dtype."""
-
-    name: str
-    dtype: torch.dtype
-
-    def __str__(self) -> str:
-        return self.name
 
 
 class _FlyCode:
@@ -183,7 +117,7 @@ class _FlyCode:
         self.load_lines: list[str] = []
         self.body_lines: list[str] = []
         self.loaded: list[str] = []
-        self.cache: dict[str, _Var] = {}
+        self.cache: dict[str, FlyDSLValue] = {}
         self.counter = itertools.count()
         # Epilogue arguments: (buffer variable, epilogue arg index, tile view).
         self.args: dict[str, tuple[str, int, bool]] = {}
@@ -195,19 +129,19 @@ class _FlyCode:
         self.num_args = 0
         self.word_args: dict[int, int] = {}
         self.fast_math = False
-        # Decoded one-byte floats, by variable, and the bytes they decode.
-        self.encoded: dict[str, _Var] = {}
 
-    def emit(self, line: str, dtype: torch.dtype, *, hoist: bool = False) -> _Var:
+    def emit(
+        self, line: str, dtype: torch.dtype, *, hoist: bool = False
+    ) -> FlyDSLValue:
         var = self.cache.get(line)
         if var is not None:
             return var
         if hoist:
-            var = _Var(f"l{next(self.counter)}", dtype)
+            var = FlyDSLValue(f"l{next(self.counter)}", dtype)
             self.load_lines.append(f"{var} = {line}")
             self.loaded.append(var)
         else:
-            var = _Var(f"t{next(self.counter)}", dtype)
+            var = FlyDSLValue(f"t{next(self.counter)}", dtype)
             self.body_lines.append(f"{var} = {line}")
         self.cache[line] = var
         return var
@@ -241,7 +175,7 @@ class _FlyCode:
         if not self.fast_math:
             yield
             return
-        code.writeline("with fge.fast_math():")
+        code.writeline("with fpw.fast_math():")
         with code.indent():
             yield
 
@@ -288,301 +222,22 @@ class _FlyCode:
         return code.getvalue()
 
 
-class _FlyOps(DefaultHandler):
-    """FlyDSL scalar code for Inductor's pointwise ops."""
+class _FlyOps(FlyDSLOps):
+    """FlyDSL scalar code for Inductor's pointwise ops, in the epilogue."""
 
     def __init__(self, code: _FlyCode) -> None:
+        super().__init__()
         self.code = code
 
-    def emit(self, line: str, dtype: torch.dtype) -> _Var:
+    @property
+    def fast_math(self) -> bool:  # type: ignore[override]
+        return self.code.fast_math
+
+    def emit(self, line: str, dtype: torch.dtype) -> FlyDSLValue:
         return self.code.emit(line, dtype)
 
-    def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
-        if name in _UNARY_MATH:
-            (x,) = args
-            x = self.as_float(x)
-            return self.emit(f"fx.math.{_UNARY_MATH[name]}({x})", x.dtype)
-        if name == "tanh" and self.code.fast_math:
-            # 1 - 2 / (1 + e^2x) on the native exp and reciprocal.
-            (x,) = args
-            x = self.as_float(x)
-            one, two = self.literal(1, x.dtype), self.literal(2, x.dtype)
-            return self.emit(
-                f"({one} - {two} / ({one} + fx.math.exp({two} * {x})))", x.dtype
-            )
-        if name in flydsl_kernels.epilogue_runtime.OCML_MATH:
-            (x,) = args
-            x = self.as_float(x)
-            if x.dtype not in (torch.float32, torch.float64):
-                x = self.to_dtype(x, torch.float32)
-            bits = 8 * x.dtype.itemsize
-            return self.emit(f"fge.ocml({name!r}, {x}, {bits})", x.dtype)
-        raise _reject(f"ops.{name} has no FlyDSL lowering")
-
-    # Values and casts.
-
-    def as_float(self, x: _Var) -> _Var:
-        if x.dtype.is_floating_point:
-            return x
-        return self.to_dtype(x, torch.float32)
-
-    def cast(self, x: _Var, dtype: torch.dtype) -> _Var:
-        if x.dtype == dtype:
-            return x
-        return self.to_dtype(x, dtype)
-
-    def promote(self, *values: _Var) -> tuple[_Var, ...]:
-        dtype = functools.reduce(torch.promote_types, (v.dtype for v in values))
-        return tuple(self.cast(v, dtype) for v in values)
-
-    def literal(self, value: Any, dtype: torch.dtype) -> str:
-        if dtype is torch.bool:
-            return f"fx.Boolean({bool(value)})"
-        if dtype.is_floating_point:
-            value = float(value)
-            text = repr(value) if math.isfinite(value) else f"float({str(value)!r})"
-            return f"{_fly_type(dtype)}({text})"
-        return f"{_fly_type(dtype)}({int(value)})"
-
-    def constant(self, value: Any, dtype: torch.dtype) -> _Var:
-        dtype = _compute_dtype(dtype)
-        return self.emit(self.literal(value, dtype), dtype)
-
-    def to_dtype(
-        self,
-        x: _Var,
-        dtype: torch.dtype,
-        src_dtype: torch.dtype | None = None,
-        use_compute_types: bool = True,
-    ) -> _Var:
-        if dtype in _BYTE_FLOATS or x.dtype in _BYTE_FLOATS:
-            return self.byte_float_cast(x, dtype, use_compute_types)
-        compute = _compute_dtype(dtype)
-        if use_compute_types and compute is not dtype:
-            # Round to the narrow dtype, then compute in its wider type.
-            if x.dtype == dtype:
-                return self.cast(x, compute)
-            narrow = self.emit(f"{x}.to({_fly_type(dtype)})", dtype)
-            return self.emit(f"{narrow}.to({_fly_type(compute)})", compute)
-        if x.dtype == dtype:
-            return x
-        if dtype is torch.bool:
-            return self.emit(f"({x} != {self.literal(0, x.dtype)})", dtype)
-        if x.dtype is torch.bool:
-            one, zero = self.literal(1, dtype), self.literal(0, dtype)
-            return self.emit(f"{x}.select({one}, {zero})", dtype)
-        return self.emit(f"{x}.to({_fly_type(dtype)})", dtype)
-
-    def byte_float_cast(
-        self, x: _Var, dtype: torch.dtype, use_compute_types: bool
-    ) -> _Var:
-        """Convert to or from a one-byte float, which is held as its byte."""
-        if x.dtype == dtype:
-            return x
-        if x.dtype in _BYTE_FLOATS:
-            fmt = _BYTE_FLOATS[x.dtype]
-            if fmt is None:
-                raise _reject(f"{x.dtype} values can only be reinterpreted")
-            decoded = self.emit(f"fge.decode_{fmt}({x})", torch.float32)
-            return self.to_dtype(decoded, dtype, use_compute_types=use_compute_types)
-        fmt = _BYTE_FLOATS[dtype]
-        if fmt is None:
-            raise _reject(f"{dtype} values can only be reinterpreted")
-        x = self.cast(x, torch.float32)
-        byte = self.emit(f"fge.encode_{fmt}({x})", dtype)
-        if not use_compute_types:
-            return byte
-        decoded = self.emit(f"fge.decode_{fmt}({byte})", torch.float32)
-        self.code.encoded[decoded.name] = byte
-        return decoded
-
-    def to_byte_float(self, x: _Var, dtype: torch.dtype) -> _Var:
-        """The byte of a value stored as a one-byte float."""
-        encoded = self.code.encoded.get(x.name)
-        if encoded is not None and encoded.dtype == dtype:
-            return encoded
-        return self.to_dtype(x, dtype, use_compute_types=False)
-
-    def to_dtype_bitcast(
-        self, x: _Var, dtype: torch.dtype, src_dtype: torch.dtype
-    ) -> _Var:
-        # The bits of the value in src_dtype itself, not its compute type.
-        if src_dtype in _BYTE_FLOATS:
-            x = self.to_byte_float(x, src_dtype)
-        elif x.dtype != src_dtype:
-            x = self.to_dtype(x, src_dtype, use_compute_types=False)
-        if src_dtype in _BYTE_FLOATS or dtype in _BYTE_FLOATS:
-            # One-byte floats are held as their bytes.
-            if src_dtype.itemsize != 1 or dtype.itemsize != 1:
-                raise _reject(f"cannot reinterpret {src_dtype} as {dtype}")
-            fly = "fx.Int8" if dtype is torch.int8 else "fx.Uint8"
-            return self.emit(f"{x}.bitcast({fly})", dtype)
-        return self.emit(f"{x}.bitcast({_fly_type(dtype)})", dtype)
-
-    # Arithmetic.
-
-    def _binary(self, a: _Var, b: _Var, op: str) -> _Var:
-        a, b = self.promote(a, b)
-        return self.emit(f"({a} {op} {b})", a.dtype)
-
-    def add(self, a: _Var, b: _Var) -> _Var:
-        return self._binary(a, b, "+")
-
-    def sub(self, a: _Var, b: _Var) -> _Var:
-        return self._binary(a, b, "-")
-
-    def mul(self, a: _Var, b: _Var) -> _Var:
-        return self._binary(a, b, "*")
-
-    def truediv(self, a: _Var, b: _Var) -> _Var:
-        return self._binary(self.as_float(a), self.as_float(b), "/")
-
-    def div(self, a: _Var, b: _Var) -> _Var:
-        return self.truediv(a, b)
-
-    def neg(self, x: _Var) -> _Var:
-        return self.emit(f"(-{x})", x.dtype)
-
-    def abs(self, x: _Var) -> _Var:
-        return self.emit(f"abs({x})", x.dtype)
-
-    def reciprocal(self, x: _Var) -> _Var:
-        x = self.as_float(x)
-        return self.emit(f"({self.literal(1, x.dtype)} / {x})", x.dtype)
-
-    def square(self, x: _Var) -> _Var:
-        return self.emit(f"({x} * {x})", x.dtype)
-
-    def maximum(self, a: _Var, b: _Var) -> _Var:
-        a, b = self.promote(a, b)
-        if a.dtype.is_floating_point:
-            return self.emit(f"{a}.maximumf({b})", a.dtype)
-        return self.emit(f"({a} > {b}).select({a}, {b})", a.dtype)
-
-    def minimum(self, a: _Var, b: _Var) -> _Var:
-        a, b = self.promote(a, b)
-        if a.dtype.is_floating_point:
-            return self.emit(f"{a}.minimumf({b})", a.dtype)
-        return self.emit(f"({a} < {b}).select({a}, {b})", a.dtype)
-
-    def relu(self, x: _Var) -> _Var:
-        return self.maximum(x, self.constant(0, x.dtype))
-
-    def sigmoid(self, x: _Var) -> _Var:
-        x = self.as_float(x)
-        one = self.literal(1, x.dtype)
-        return self.emit(f"({one} / ({one} + fx.math.exp(-{x})))", x.dtype)
-
-    def pow(self, a: _Var, b: _Var) -> _Var:
-        a, b = self.promote(self.as_float(a), self.as_float(b))
-        return self.emit(f"fx.math.powf({a}, {b})", a.dtype)
-
-    def fma(self, a: _Var, b: _Var, c: _Var) -> _Var:
-        a, b, c = self.promote(a, b, c)
-        return self.emit(f"fx.math.fma({a}, {b}, {c})", a.dtype)
-
-    def sign(self, x: _Var) -> _Var:
-        one, zero = self.literal(1, x.dtype), self.literal(0, x.dtype)
-        return self.emit(
-            f"({x} > {zero}).select({one}, ({x} < {zero}).select(-{one}, {zero}))",
-            x.dtype,
-        )
-
-    def isnan(self, x: _Var) -> _Var:
-        return self.emit(f"({x} != {x})", torch.bool)
-
-    def isinf(self, x: _Var) -> _Var:
-        inf = self.literal(float("inf"), x.dtype)
-        return self.emit(f"(abs({x}) == {inf})", torch.bool)
-
-    # Comparisons and logic.
-
-    def _compare(self, a: _Var, b: _Var, op: str) -> _Var:
-        a, b = self.promote(a, b)
-        return self.emit(f"({a} {op} {b})", torch.bool)
-
-    def lt(self, a: _Var, b: _Var) -> _Var:
-        return self._compare(a, b, "<")
-
-    def le(self, a: _Var, b: _Var) -> _Var:
-        return self._compare(a, b, "<=")
-
-    def gt(self, a: _Var, b: _Var) -> _Var:
-        return self._compare(a, b, ">")
-
-    def ge(self, a: _Var, b: _Var) -> _Var:
-        return self._compare(a, b, ">=")
-
-    def eq(self, a: _Var, b: _Var) -> _Var:
-        return self._compare(a, b, "==")
-
-    def ne(self, a: _Var, b: _Var) -> _Var:
-        return self._compare(a, b, "!=")
-
-    def _bitwise(self, a: _Var, b: _Var, op: str) -> _Var:
-        a, b = self.promote(a, b)
-        if a.dtype.is_floating_point:
-            raise _reject("bitwise ops on floats")
-        return self.emit(f"({a} {op} {b})", a.dtype)
-
-    def logical_and(self, a: _Var, b: _Var) -> _Var:
-        return self._bitwise(self.cast(a, torch.bool), self.cast(b, torch.bool), "&")
-
-    def logical_or(self, a: _Var, b: _Var) -> _Var:
-        return self._bitwise(self.cast(a, torch.bool), self.cast(b, torch.bool), "|")
-
-    def logical_xor(self, a: _Var, b: _Var) -> _Var:
-        return self._bitwise(self.cast(a, torch.bool), self.cast(b, torch.bool), "^")
-
-    def logical_not(self, a: _Var) -> _Var:
-        a = self.cast(a, torch.bool)
-        return self.emit(f"({a} ^ fx.Boolean(True))", torch.bool)
-
-    def bitwise_and(self, a: _Var, b: _Var) -> _Var:
-        return self._bitwise(a, b, "&")
-
-    def bitwise_or(self, a: _Var, b: _Var) -> _Var:
-        return self._bitwise(a, b, "|")
-
-    def bitwise_xor(self, a: _Var, b: _Var) -> _Var:
-        return self._bitwise(a, b, "^")
-
-    def bitwise_not(self, a: _Var) -> _Var:
-        if a.dtype is torch.bool:
-            return self.logical_not(a)
-        if a.dtype.is_floating_point:
-            raise _reject("bitwise ops on floats")
-        return self.emit(f"(~{a})", a.dtype)
-
-    def bitwise_left_shift(self, a: _Var, b: _Var) -> _Var:
-        return self._bitwise(a, b, "<<")
-
-    def bitwise_right_shift(self, a: _Var, b: _Var) -> _Var:
-        return self._bitwise(a, b, ">>")
-
-    def and_(self, a: _Var, b: _Var) -> _Var:
-        return self.bitwise_and(a, b)
-
-    def or_(self, a: _Var, b: _Var) -> _Var:
-        return self.bitwise_or(a, b)
-
-    def where(self, cond: _Var, a: _Var, b: _Var) -> _Var:
-        a, b = self.promote(a, b)
-        cond = self.cast(cond, torch.bool)
-        return self.emit(f"{cond}.select({a}, {b})", a.dtype)
-
-    def combine(self, reduction_type: str, a: _Var, b: _Var) -> _Var:
-        if reduction_type == "sum":
-            return self.add(a, b)
-        if reduction_type == "prod":
-            return self.mul(a, b)
-        if reduction_type == "max":
-            return self.maximum(a, b)
-        if reduction_type == "min":
-            return self.minimum(a, b)
-        if reduction_type == "any":
-            return self.logical_or(a, b)
-        raise _reject(f"{reduction_type} reductions have no FlyDSL lowering")
+    def unsupported(self, reason: str) -> Exception:
+        return _reject(reason)
 
 
 _ROW = sympy_index_symbol("epi_row")
@@ -708,7 +363,7 @@ class _FlyEpilogueOps(_EpilogueOps):
         return self.code.emit(line, dtype)
 
     def compute_dtype(self, dtype: torch.dtype) -> torch.dtype:
-        return _compute_dtype(dtype)
+        return compute_dtype(dtype)
 
     def round_to(self, value: Any, dtype: torch.dtype, shape: Sequence[str]) -> Any:
         value = self.materialize(value)
@@ -736,7 +391,7 @@ class _FlyEpilogueOps(_EpilogueOps):
         printed = self.print_index(index)
         line = f"{self.code.buffer(self.arg_index[name])}[{printed}]"
         hoist = not _ROW_VARS.search(printed)
-        if dtype in _BYTE_FLOATS:
+        if dtype in BYTE_FLOATS:
             byte = self.code.emit(line, dtype, hoist=hoist)
             return (
                 self.fly.cast(byte, compute)
@@ -752,7 +407,7 @@ class _FlyEpilogueOps(_EpilogueOps):
     def acc_value(self, coords: Sequence[sympy.Expr]) -> Any:
         return self.acc_lane(self.lane_col())
 
-    def acc_lane(self, col: int) -> _Var:
+    def acc_lane(self, col: int) -> FlyDSLValue:
         vec = self.code.vec
         return self.code.emit(
             f"t.frag[epi_v * {vec} + {col}].to(fx.Float32)", torch.float32
@@ -869,8 +524,8 @@ class _FlyEpilogueOps(_EpilogueOps):
         return groups
 
     def butterfly(
-        self, reduction_type: str, value: _Var, threads: int, stride: str = "1"
-    ) -> _Var:
+        self, reduction_type: str, value: FlyDSLValue, threads: int, stride: str = "1"
+    ) -> FlyDSLValue:
         """Combine a value across a group's ``threads`` threads, ``stride``
         lanes apart, in each of them."""
         fly = self.fly
@@ -913,7 +568,7 @@ class _FlyEpilogueOps(_EpilogueOps):
     # Outputs.
 
     def store_value(
-        self, output: _Output, value: _Var, layout: ir.Layout, coords: Any
+        self, output: _Output, value: FlyDSLValue, layout: ir.Layout, coords: Any
     ) -> None:
         """Store one lane of an output, through a tile fragment if it can."""
         dtype = layout.dtype
@@ -941,7 +596,7 @@ class _FlyEpilogueOps(_EpilogueOps):
         if dtype is torch.bool:
             fly = "fx.Uint8"
             stored = [f"{v}.select(fx.Uint8(1), fx.Uint8(0))" for _, v, _ in pending]
-        elif dtype in _BYTE_FLOATS:
+        elif dtype in BYTE_FLOATS:
             fly = "fx.Uint8"
             stored = [str(self.fly.to_byte_float(v, dtype)) for _, v, _ in pending]
         else:
@@ -1185,7 +840,7 @@ class _FlyEpilogueGen(_FlyEpilogueOps):
         self.tile_args = tile_args
         self.fragments: dict[int, str] = {}
         # Lanes of the output being emitted: (index, value, lane mask).
-        self.pending: list[tuple[sympy.Expr, _Var, str]] = []
+        self.pending: list[tuple[sympy.Expr, FlyDSLValue, str]] = []
 
     def output_layout(self, output: _Output) -> ir.Layout:
         return self.plan.main_layout if output.target is None else output.layout

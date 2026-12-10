@@ -13253,7 +13253,7 @@ class TestFlexGemmFlyDSLFusedEpilogueDevice(TestCase):
             b,
         )
         self.assertSingleFusedTemplate(code)
-        self.assertIn("with fge.fast_math():", code)
+        self.assertIn("with fpw.fast_math():", code)
 
     def test_unsupported_epilogue_falls_back(self):
         a, b = self.operands()
