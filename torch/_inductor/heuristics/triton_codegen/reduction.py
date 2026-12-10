@@ -14,6 +14,9 @@ from torch._inductor.heuristics.registry import (
     CodegenConfigHeuristics,
     register_codegen_heuristic,
 )
+from torch._inductor.heuristics.triton_codegen.common import (
+    _gfx1250_max_autotune_device,
+)
 from torch._inductor.runtime.hints import ReductionHint, TRITON_MAX_BLOCK
 from torch._inductor.runtime.runtime_utils import last_power_of_2, next_power_of_2
 from torch._inductor.utils import prefix_is_reduction
@@ -21,6 +24,7 @@ from torch.utils._ordered_set import OrderedSet
 
 
 if TYPE_CHECKING:
+    from torch._inductor.runtime.hints import DeviceProperties
     from torch._inductor.runtime.triton_compat import Config
 
 
@@ -129,6 +133,19 @@ def _adapt_config_for_tiling(
     )
 
 
+def _is_register_intensive(
+    size_hints: dict[str, int], inductor_meta: dict[str, Any]
+) -> bool:
+    """Whether a reduction's x size hint is at least 1024 and it does at least 10
+    loads and reductions in all. For such a kernel, get_configs lowers MAX_R0_BLOCK
+    to 1024 and builds its contiguous, tiny and outer candidates with
+    register_intensive=True, which halves the cap on num_warps (see _num_warps)."""
+    loads_and_red = inductor_meta.get("num_load", 0) + inductor_meta.get(
+        "num_reduction", 0
+    )
+    return size_hints["x"] >= 1024 and loads_and_red >= 10
+
+
 def _outer_config_opt(
     make_config, size_hints, rnumel, inductor_meta, num_dynamic, register_intensive
 ):
@@ -203,7 +220,6 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             "max_autotune_pointwise"
         )
 
-        register_intensive = False
         loads_and_red = inductor_meta.get("num_load", 0) + inductor_meta.get(
             "num_reduction", 0
         )
@@ -211,9 +227,9 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         device_major = triton_meta["device"].major
         warp_size = triton_meta["device"].warp_size_or_default
         MAX_R0_BLOCK = 1024 if device_major is not None and device_major >= 10 else 2048
-        if size_hints["x"] >= 1024 and loads_and_red >= 10:
+        register_intensive = _is_register_intensive(size_hints, inductor_meta)
+        if register_intensive:
             MAX_R0_BLOCK = 1024
-            register_intensive = True
 
         if triton_meta.get("native_matmul"):
             if len(size_hints) == 3:
@@ -325,6 +341,27 @@ class ReductionHeuristic(CodegenConfigHeuristics):
 
         return self._finalize_configs(
             result_configs, make_config, size_hints, inductor_meta
+        )
+
+    def get_reduction_configs(
+        self,
+        *,
+        size_hints: dict[str, int],
+        inductor_meta: dict[str, Any],
+        triton_meta: dict[str, Any],
+        num_dynamic: int = 0,
+    ) -> list[Config]:
+        """Configs for a plain (non-persistent) reduction kernel, the ones
+        reduction() autotunes over.
+
+        Cooperative reductions and split scans start from get_configs instead, so a
+        device list meant only for plain reductions overrides this method.
+        """
+        return self.get_configs(
+            size_hints=size_hints,
+            inductor_meta=inductor_meta,
+            triton_meta=triton_meta,
+            num_dynamic=num_dynamic,
         )
 
     def get_persistent_configs(
@@ -679,6 +716,43 @@ class ReductionHeuristic(CodegenConfigHeuristics):
 # ------------------------------------------------------------------
 
 
+def _gfx1250_reduction_device(
+    size_hints: dict[str, int],
+    inductor_meta: dict[str, Any],
+    triton_meta: dict[str, Any],
+) -> DeviceProperties | None:
+    """The kernel's device if the measured gfx1250 reduction configs apply to it,
+    else None.
+
+    They were measured on reductions over x and r0_ only. Tiled, multi-dimensional,
+    native-matmul, deterministic, batch-invariant and strict-sum reductions keep
+    Inductor's configs.
+    """
+    if (
+        size_hints.keys() != {"x", "r0_"}
+        or triton_meta.get("native_matmul")
+        or inductor_meta.get("deterministic")
+        or inductor_meta.get("batch_invariant")
+        or inductor_meta.get("force_filter_reduction_configs")
+        or inductor_meta.get("are_deterministic_algorithms_enabled")
+        or inductor_meta.get("strict_sum_rblock") is not None
+    ):
+        return None
+    return _gfx1250_max_autotune_device(inductor_meta, triton_meta)
+
+
+def _within_max_persistent_rblock(
+    config: Config, inductor_meta: dict[str, Any]
+) -> bool:
+    """Whether a config passes the limit ROCm applies to its reduction configs:
+    XBLOCK times the kernel's max_persistent_rblock is at most 4096."""
+    max_persistent_rblock = inductor_meta.get("max_persistent_rblock", 0)
+    return (
+        max_persistent_rblock <= 0
+        or config.kwargs.get("XBLOCK", 0) * max_persistent_rblock <= 4096  # type: ignore[union-attr]
+    )
+
+
 @register_codegen_heuristic("reduction", "hip", register=torch.version.hip is not None)
 class ROCmReductionHeuristic(ReductionHeuristic):
     """Reduction configs for ROCm/HIP devices."""
@@ -701,15 +775,7 @@ class ROCmReductionHeuristic(ReductionHeuristic):
             make_config(512, 8, num_warps=4, num_stages=1, waves_per_eu=1),
         ]
         configs.extend(hip_configs)
-
-        max_persistent_rblock = inductor_meta.get("max_persistent_rblock", 0)
-        if max_persistent_rblock > 0:
-            configs = [
-                c
-                for c in configs
-                if c.kwargs.get("XBLOCK", 0) * max_persistent_rblock <= 4096
-            ]
-        return configs
+        return [c for c in configs if _within_max_persistent_rblock(c, inductor_meta)]
 
     def _persistent_xblock_vals(self) -> list[int]:
         return [1, 4, 8, 16, 32, 64, 128, 256]

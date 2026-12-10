@@ -14,11 +14,16 @@ from torch._inductor.heuristics.registry import (
     CodegenConfigHeuristics,
     register_codegen_heuristic,
 )
+from torch._inductor.heuristics.triton_codegen.common import (
+    _gfx1250_max_autotune_device,
+)
 from torch._inductor.runtime.hints import TileHint, TRITON_MAX_BLOCK
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from torch._inductor.runtime.hints import DeviceProperties
 
 
 # ----------------------------------------------------------------------
@@ -38,6 +43,7 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
         hinted_configs: list[Any],
         tile_hint: TileHint | None = None,
         inductor_meta: dict[str, Any] | None = None,
+        triton_meta: dict[str, Any] | None = None,
     ) -> list[Any]:
         inductor_meta = inductor_meta or {}
         n = len(size_hints)
@@ -53,6 +59,7 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
                 triton_config_fn,
                 tile_hint,
                 inductor_meta,
+                triton_meta,
             )
         if n == 3:
             return self._configs_3d(
@@ -75,7 +82,14 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
         ]
 
     def _configs_2d(
-        self, size_hints, bs, hinted_configs, triton_config_fn, tile_hint, inductor_meta
+        self,
+        size_hints,
+        bs,
+        hinted_configs,
+        triton_config_fn,
+        tile_hint,
+        inductor_meta,
+        triton_meta=None,
     ):
         if (
             not inductor_meta.get("autotune_pointwise", True)
@@ -120,6 +134,20 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
 # ----------------------------------------------------------------------
 
 
+def _gfx1250_pointwise_device(
+    inductor_meta: dict[str, Any], triton_meta: dict[str, Any] | None
+) -> DeviceProperties | None:
+    """The kernel's device if the measured gfx1250 pointwise configs apply to it,
+    else None.
+
+    Kernels with atomic adds or autotune hints, which the configs were not measured
+    on, keep Inductor's configs.
+    """
+    if inductor_meta.get("atomic_add_found") or inductor_meta.get("autotune_hints"):
+        return None
+    return _gfx1250_max_autotune_device(inductor_meta, triton_meta)
+
+
 @register_codegen_heuristic("pointwise", "hip", register=torch.version.hip is not None)
 class ROCmPointwiseHeuristic(PointwiseHeuristic):
     """Pointwise configs for ROCm/HIP devices.
@@ -162,7 +190,14 @@ class ROCmPointwiseHeuristic(PointwiseHeuristic):
         return configs
 
     def _configs_2d(
-        self, size_hints, bs, hinted_configs, triton_config_fn, tile_hint, inductor_meta
+        self,
+        size_hints,
+        bs,
+        hinted_configs,
+        triton_config_fn,
+        tile_hint,
+        inductor_meta,
+        triton_meta=None,
     ):
         # ROCm doesn't skip autotune for SQUARE tile hints
         if not inductor_meta.get("autotune_pointwise", True) and not (
@@ -208,7 +243,14 @@ class XPUPointwiseHeuristic(PointwiseHeuristic):
         return configs
 
     def _configs_2d(
-        self, size_hints, bs, hinted_configs, triton_config_fn, tile_hint, inductor_meta
+        self,
+        size_hints,
+        bs,
+        hinted_configs,
+        triton_config_fn,
+        tile_hint,
+        inductor_meta,
+        triton_meta=None,
     ):
         # XPU doesn't skip autotune for SQUARE tile hints
         if not inductor_meta.get("autotune_pointwise", True) and not (
