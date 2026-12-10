@@ -97,6 +97,7 @@ from torch._inductor.custom_graph_pass import (
 )
 from torch._inductor.freezing_utils import has_frozen_params, is_frozen_param
 from torch._inductor.runtime.compile_tasks import _reload_python_module
+from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.runtime.runtime_utils import cache_dir, default_cache_dir
 from torch._inductor.utils import (
     ALIGN_BYTES,
@@ -183,7 +184,14 @@ class CacheInfo(TypedDict, total=False):
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, KeysView, Sequence
+    from collections.abc import (
+        Callable,
+        Generator,
+        Iterable,
+        Iterator,
+        KeysView,
+        Sequence,
+    )
     from concurrent.futures import Future
 
     from .compile_fx import _CompileFxKwargs
@@ -1372,38 +1380,23 @@ class FxGraphHashDetails:
     )
 
     @classmethod
-    def _contains_tensor(cls, value: Any) -> bool:
+    def _tensor_devices(cls, value: Any) -> Iterator[torch.device]:
         if isinstance(value, torch.Tensor):
-            return True
-        if isinstance(value, (list, tuple, OrderedSet, frozenset)):
-            return any(cls._contains_tensor(x) for x in value)
-        if isinstance(value, dict):
-            return any(
-                cls._contains_tensor(x)
-                for x in itertools.chain(value.keys(), value.values())
-            )
-        return False
-
-    @classmethod
-    def _contains_cpu_tensor(cls, value: Any) -> bool:
-        if isinstance(value, torch.Tensor):
-            return value.device.type == "cpu"
-        if isinstance(value, (list, tuple, OrderedSet, frozenset)):
-            return any(cls._contains_cpu_tensor(x) for x in value)
-        if isinstance(value, dict):
-            return any(
-                cls._contains_cpu_tensor(x)
-                for x in itertools.chain(value.keys(), value.values())
-            )
-        return False
+            yield value.device
+        elif isinstance(value, (list, tuple, OrderedSet, frozenset)):
+            for item in value:
+                yield from cls._tensor_devices(item)
+        elif isinstance(value, dict):
+            for item in itertools.chain(value.keys(), value.values()):
+                yield from cls._tensor_devices(item)
 
     @staticmethod
-    def _device_type(value: Any) -> str | None:
+    def _as_device(value: Any) -> torch.device | None:
         if isinstance(value, torch.device):
-            return value.type
+            return value
         if isinstance(value, str):
             try:
-                return torch.device(value).type
+                return torch.device(value)
             except RuntimeError:
                 return None
         return None
@@ -1424,59 +1417,49 @@ class FxGraphHashDetails:
         )
 
     @classmethod
-    def _factory_device_type(cls, node: torch.fx.Node) -> str | None:
+    def _node_device(cls, node: torch.fx.Node) -> torch.device | None:
         if node.op != "call_function":
             return None
-
-        is_default_device_factory = cls._is_factory_target(
+        is_factory = cls._is_factory_target(
             node.target,
             _default_device_constructor_targets(),
             _default_device_constructor_overload_packets(),
         )
-        is_like_factory = cls._is_factory_target(
-            node.target,
-            cls.LIKE_FACTORY_TARGETS,
-            cls.LIKE_FACTORY_PACKETS,
+        is_like = cls._is_factory_target(
+            node.target, cls.LIKE_FACTORY_TARGETS, cls.LIKE_FACTORY_PACKETS
         )
-        if not (is_default_device_factory or is_like_factory):
-            return None
-
-        device_type = cls._device_type(node.kwargs.get("device"))
-        if device_type is not None:
-            return device_type
-
         schema = getattr(node.target, "_schema", None)
-        if schema is not None:
+        if not (is_factory or is_like or schema is not None):
+            return None
+        device = cls._as_device(node.kwargs.get("device"))
+        if device is None and schema is not None:
             for arg, value in zip(schema.arguments, node.args):
                 if arg.name == "device":
-                    device_type = cls._device_type(value)
-                    if device_type is not None:
-                        return device_type
-
-        if is_like_factory:
-            return None
-        return torch.device(torch.get_default_device()).type
+                    device = cls._as_device(value)
+                    break
+        if device is not None:
+            # Keep the CPU thread-count key restricted to known factories
+            # when output metadata is unavailable.
+            return device if is_factory or is_like or device.type == "cuda" else None
+        if is_factory and not is_like:
+            return torch.device(torch.get_default_device())
+        return None
 
     @classmethod
-    def _may_generate_cpu_cpp_code(
+    def _graph_devices(
         cls, gm: torch.fx.GraphModule | None, example_inputs: Sequence[InputType]
-    ) -> bool:
-        if cls._contains_cpu_tensor(example_inputs):
-            return True
+    ) -> Iterator[torch.device]:
+        yield from cls._tensor_devices(example_inputs)
         if gm is None:
-            return False
+            return
         for module in gm.modules():
-            if not isinstance(module, torch.fx.GraphModule):
-                continue
-            for node in module.graph.nodes:
-                tensor_metadata = cls._tensor_metadata(node)
-                if cls._contains_cpu_tensor(tensor_metadata):
-                    return True
-                if not cls._contains_tensor(tensor_metadata) and (
-                    cls._factory_device_type(node) == "cpu"
-                ):
-                    return True
-        return False
+            if isinstance(module, torch.fx.GraphModule):
+                for node in module.graph.nodes:
+                    devices = tuple(cls._tensor_devices(cls._tensor_metadata(node)))
+                    if devices:
+                        yield from devices
+                    elif (device := cls._node_device(node)) is not None:
+                        yield device
 
     def __init__(
         self,
@@ -1583,6 +1566,30 @@ class FxGraphHashDetails:
             torch.utils.deterministic.fill_uninitialized_memory,  # type: ignore[attr-defined]
         )
 
+        devices: Iterable[torch.device] = self._graph_devices(gm, example_inputs)
+        if torch.version.hip:
+            # The system key describes the process-current GPU. Hash model and
+            # launch resources for GPUs used by this graph, including intermediates.
+            devices = OrderedSet(devices)
+            try:
+                indices = OrderedSet(
+                    torch.cuda.current_device() if d.index is None else d.index
+                    for d in devices
+                    if d.type == "cuda"
+                )
+                if indices:
+                    self.rocm_graph_devices = tuple(
+                        (
+                            torch.cuda.get_device_name(i),
+                            DeviceProperties.create(torch.device("cuda", i)),
+                        )
+                        for i in sorted(indices)
+                    )
+            except (AssertionError, RuntimeError) as error:
+                raise BypassFxGraphCache(
+                    "ROCm graph device properties unavailable"
+                ) from error
+
         # CPU C++ kernels specialize on torch.get_num_threads() when cpp.threads
         # is left at its runtime default and dynamic threading is disabled.
         # Include that resolved value so FX graph cache entries compiled under
@@ -1590,7 +1597,7 @@ class FxGraphHashDetails:
         if (
             config.cpp.threads < 1
             and not config.cpp.dynamic_threads
-            and self._may_generate_cpu_cpp_code(gm, example_inputs)
+            and any(d.type == "cpu" for d in devices)
         ):
             self.cpp_runtime_thread_count = parallel_num_threads()
 

@@ -1900,6 +1900,11 @@ class triton:
     Config specific to codegen/triton.py
     """
 
+    # None selects validated exact-addition scans on MI355X. True also permits
+    # experimental floating-point reassociation, and False disables both.
+    amd_two_pass_scan: bool | None = None if torch.version.hip is not None else False
+    amd_two_pass_scan_fp64 = True
+
     # torchTLX enablement. None (the default) means TLX is never considered
     # (standard Inductor behavior); "allow" lets TLX compete via autotuning;
     # "force" uses only TLX templates plus forced epilogue fusion. Also a

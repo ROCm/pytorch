@@ -264,6 +264,30 @@ class TritonMeta(typing.TypedDict, total=False):
     backend_options: dict[str, typing.Any]
 
 
+def amd_scan_parameters(
+    device: DeviceProperties, rows: int, width: int
+) -> tuple[int, int] | None:
+    processors = device.multi_processor_count
+    wave = device.warp_size
+    threads = device.max_threads_per_block
+    if (
+        device.type != "hip"
+        or processors < 4
+        or not wave
+        or not threads
+        or threads < wave
+    ):
+        return None
+    minimum = 32 * wave
+    if not 1 <= rows <= processors or width < 16 * minimum:
+        return None
+    per_chunk = (width + 4 * processors - 1) // (4 * processors)
+    block = max(minimum, 1 << (per_chunk - 1).bit_length())
+    if block > 128 * wave:
+        return None
+    return block, min(8, threads // wave)
+
+
 class InductorMeta(typing.TypedDict, total=False):
     """The inductor kernel-config / heuristics metadata bag.
 
