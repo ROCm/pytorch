@@ -15,6 +15,7 @@ from torch._inductor.heuristics.registry import (
     register_codegen_heuristic,
 )
 from torch._inductor.heuristics.triton_codegen.common import (
+    _filter_measured_configs,
     _gfx1250_max_autotune_device,
 )
 from torch._inductor.runtime.hints import ReductionHint, TRITON_MAX_BLOCK
@@ -753,9 +754,67 @@ def _within_max_persistent_rblock(
     )
 
 
+# (XBLOCK, R0_BLOCK, num_warps), each with num_stages=1. R0_BLOCK may exceed the
+# MAX_R0_BLOCK of get_configs, which bounds only two of Inductor's own candidates.
+_GFX1250_REDUCTION = (
+    (2, 4096, 4),
+    (128, 4, 4),
+    (64, 128, 16),
+    (2, 8192, 8),
+    (128, 32, 4),
+    (64, 256, 4),
+    (8, 1024, 8),
+    (1, 1024, 8),
+)
+
+
 @register_codegen_heuristic("reduction", "hip", register=torch.version.hip is not None)
 class ROCmReductionHeuristic(ReductionHeuristic):
     """Reduction configs for ROCm/HIP devices."""
+
+    def get_reduction_configs(
+        self,
+        *,
+        size_hints: dict[str, int],
+        inductor_meta: dict[str, Any],
+        triton_meta: dict[str, Any],
+        num_dynamic: int = 0,
+    ) -> list[Config]:
+        device = _gfx1250_reduction_device(size_hints, inductor_meta, triton_meta)
+        if device is not None:
+            from torch._inductor.runtime.triton_heuristics import (
+                triton_config_reduction,
+            )
+
+            warp_size = device.warp_size_or_default
+            register_intensive = _is_register_intensive(size_hints, inductor_meta)
+            configs = _filter_measured_configs(
+                [
+                    triton_config_reduction(
+                        size_hints,
+                        xblock,
+                        rblock,
+                        num_warps=num_warps,
+                        num_stages=1,
+                        register_intensive=register_intensive,
+                        warp_size=warp_size,
+                    )
+                    for xblock, rblock, num_warps in _GFX1250_REDUCTION
+                ],
+                inductor_meta,
+                warp_size,
+            )
+            configs = [
+                c for c in configs if _within_max_persistent_rblock(c, inductor_meta)
+            ]
+            if configs:
+                return configs
+        return super().get_reduction_configs(
+            size_hints=size_hints,
+            inductor_meta=inductor_meta,
+            triton_meta=triton_meta,
+            num_dynamic=num_dynamic,
+        )
 
     def _get_outer_config(
         self,
