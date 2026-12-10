@@ -2,6 +2,7 @@ import os
 
 from flydsl.expr import range_constexpr
 
+from flykernels import pointwise as fpw
 from flykernels.flex_gemm import epilogue_runtime as fge
 from flykernels.flex_gemm.interface import Epilogue, EpilogueArg, FlexGemm
 from flykernels.flex_gemm.plan import GemmConfig, Problem
