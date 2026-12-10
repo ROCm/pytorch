@@ -1262,6 +1262,10 @@ def _flydsl_rejection(plan: EpiloguePlan) -> str | None:
     names = [node.get_name() for node in plan.main_inputs]
     if any(capture.get_name() in names for capture in plan.captures):
         return "the epilogue reads a GEMM operand"
+    # TODO: support a dynamic N. Column indices, epilogue tensor strides and the
+    # vector width and column groups the configs are chosen by are all derived
+    # from a static N; they would need N read from the tile, like epi_m, and its
+    # divisibility guarded like M's and K's.
     if not isinstance(sizevars.simplify(plan.n), sympy.Integer):
         return "FlyDSL FlexGEMM needs a static N"
     for node in plan.main_inputs:
