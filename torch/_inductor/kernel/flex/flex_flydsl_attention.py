@@ -537,17 +537,38 @@ def _prepare_score_mod_captures(tensors, device):
     return prepared
 
 
-def _is_gfx950_device(device) -> bool:
+def _flex_arch_wave_sizes() -> dict[str, int]:
+    """The wave size of each arch the FlyDSL FlexAttention kernels target."""
+    target = flydsl_kernels.target
+    return getattr(target, "ARCH_WAVE_SIZES", {target.FLEX_ARCH: target.WAVE_SIZE})
+
+
+def _device_arch_matches(device, archs) -> bool:
     if flydsl_kernels.unavailable_reason() or not torch.cuda.is_available():
         return False
     from ...codegen.flydsl.flydsl_scheduling import _get_flydsl_device_arch
 
     index = device.index if device.index is not None else torch.cuda.current_device()
+    arch = _get_flydsl_device_arch(index)
     return (
-        _get_flydsl_device_arch(index) == flydsl_kernels.target.FLEX_ARCH
+        arch in archs
         and torch.cuda.get_device_properties(index).warp_size
-        == flydsl_kernels.target.WAVE_SIZE
+        == _flex_arch_wave_sizes()[arch]
     )
+
+
+def _is_gfx950_device(device) -> bool:
+    return _device_arch_matches(device, (flydsl_kernels.target.FLEX_ARCH,))
+
+
+def _is_flex_device(device) -> bool:
+    """Whether the forward and fused backward run on ``device``: gfx950, or
+    an arch flykernels' portable kernels build for (gfx942, gfx1201)."""
+    return _device_arch_matches(device, tuple(_flex_arch_wave_sizes()))
+
+
+def _flex_device_reason() -> str:
+    return f"requires ROCm {'/'.join(_flex_arch_wave_sizes())} and the FlyDSL runtime"
 
 
 def _target_limits(node) -> Any:
@@ -681,8 +702,8 @@ def _get_flydsl_forward_config(
         return None, None, None, None, reason
 
     device = query.get_device()
-    if device is None or device.type != "cuda" or not _is_gfx950_device(device):
-        return refuse("requires ROCm gfx950 and the FlyDSL runtime")
+    if device is None or device.type != "cuda" or not _is_flex_device(device):
+        return refuse(_flex_device_reason())
     if full_kv_num_blocks is None or full_kv_indices is None:
         return refuse("requires full_kv_num_blocks/full_kv_indices metadata")
     lists = (kv_num_blocks, kv_indices, full_kv_num_blocks, full_kv_indices)
