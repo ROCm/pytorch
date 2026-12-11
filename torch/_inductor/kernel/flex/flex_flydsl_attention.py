@@ -1263,7 +1263,8 @@ def create_flydsl_flex_attention_kernel(
     )
     autotuning = config.flydsl_enable_autotuning
     # Without autotuning, dense prefill takes the dual-wave forward where it is
-    # faster, also at its 4-wave head dims.
+    # faster, also at its 4-wave head dims, as do causal BlockMasks at head dim
+    # 256.
     default_wide = (
         kv_head_dims is None
         and (qk_dim, v_dim) in flydsl_kernels.interface.DUALWAVE_WIDE_DEFAULT_HEAD_DIMS

@@ -317,7 +317,9 @@ class FlexKernelOptions(TypedDict, total=False):
     BlockMasks. It computes top-left causal attention from the BlockMask's shape
     alone, so the BlockMask must be the one ``create_block_mask`` builds for
     that mask_mod: edited or sparser block lists give different results.
-    Default: False. Forward only; may also be given as
+    Without autotuning, a causal BlockMask at QK and V head dims of 256 runs
+    the dual-wave forward by default, reading the block lists unless this is
+    set. Default: False. Forward only; may also be given as
     ``fwd_FLYDSL_DUALWAVE_CAUSAL``."""
 
     FLYDSL_DUALWAVE_WIDE: NotRequired[bool]
@@ -327,9 +329,10 @@ class FlexKernelOptions(TypedDict, total=False):
     Without autotuning, dense prefill (static B and Sq, Sq > 512, more 128-row
     Q blocks than CUs, no BlockMask, no score_mod) runs the dual-wave forward by
     default where it is faster, taking the 4-wave CTA at some of these head dims
-    on its own and at all of them with this option. With it set, the main
-    forward also pads Q and O to the padded head dims rather than reading them
-    in place. Default: False. Forward only; may also be given as
+    on its own and at all of them with this option; so does a top-left causal
+    BlockMask (no score_mod) at QK and V head dims of 256. With this option set,
+    the main forward also pads Q and O to the padded head dims rather than
+    reading them in place. Default: False. Forward only; may also be given as
     ``fwd_FLYDSL_DUALWAVE_WIDE``."""
 
     FLYDSL_HEAD_SLOW_ORDER: NotRequired[bool]

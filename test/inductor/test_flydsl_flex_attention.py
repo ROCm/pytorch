@@ -3662,6 +3662,59 @@ class TestFlyDSLFlexAttention(_FlyDSLFlexAttentionRuntimeMixin, TestCase):
         self.assertEqual("dualwave" in selected[0][0], dualwave)
         self._assert_matches_fp64(query, key, value, output, aux, False)
 
+    @parametrize("head_dims,dualwave", [((256, 256), True), ((128, 128), False)])
+    @torch._inductor.config.patch(
+        {"fx_graph_cache": False, "flydsl_enable_autotuning": False}
+    )
+    def test_gfx950_causal_default(self, device, head_dims, dualwave):
+        # Without autotuning, a causal BlockMask runs only the dual-wave
+        # forward, reading its block lists, at the head dims it is faster at.
+        self._require_runtime()
+        query, key, value, block_mask = self._dualwave_inputs(
+            device,
+            batch=2,
+            q_heads=8,
+            kv_heads=2,
+            seq=1000,
+            causal=True,
+            head_dims=head_dims,
+        )
+        selected = []
+        select = flex_flydsl_attention.autotune_select_algorithm
+
+        def spy_select(name, choices, *args, **kwargs):
+            selected.append([choice.name for choice in choices])
+            return select(name, choices, *args, **kwargs)
+
+        def run(q, k, v, block_mask):
+            return flex_attention(
+                q,
+                k,
+                v,
+                block_mask=block_mask,
+                enable_gqa=True,
+                kernel_options={"BACKEND": "FLYDSL"},
+                return_aux=AuxRequest(lse=True, max_scores=True),
+            )
+
+        torch._dynamo.reset()
+        with (
+            mock.patch.object(
+                flex_flydsl_attention, "autotune_select_algorithm", spy_select
+            ),
+            _forward_configs() as configs,
+        ):
+            output, aux = torch.compile(run, fullgraph=True)(
+                query, key, value, block_mask
+            )
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(len(selected[0]), 1)
+        self.assertEqual("dualwave" in selected[0][0], dualwave)
+        if dualwave:
+            self.assertTrue(configs[-1].kwargs["block_lists"])
+            self.assertFalse(configs[-1].kwargs["causal"])
+        self._assert_matches_fp64(query, key, value, output, aux, True)
+
     @parametrize("mask_kind", ["dense", "causal", "empty_heads"])
     @torch._inductor.config.patch({"fx_graph_cache": False})
     def test_gfx950_backward_direct_dq(self, device, mask_kind):
