@@ -937,6 +937,8 @@ def _as_gfx950():
             flex_flydsl_attention, "_is_gfx950_device", return_value=True
         ),
         mock.patch.object(flex_flydsl_backward, "_is_gfx950_device", return_value=True),
+        mock.patch.object(flex_flydsl_attention, "_is_flex_device", return_value=True),
+        mock.patch.object(flex_flydsl_backward, "_is_flex_device", return_value=True),
         mock.patch.object(
             flex_flydsl_attention, "_target_limits", return_value=GFX950_LIMITS
         ),
@@ -1224,6 +1226,41 @@ instantiate_device_type_tests(
 
 
 class TestFlyDSLFlexAttentionConfig(TestCase):
+    @parametrize(
+        "arch,warp_size,flex,gfx950",
+        [
+            subtest(("gfx950", 64, True, True), name="gfx950"),
+            subtest(("gfx942", 64, True, False), name="gfx942"),
+            subtest(("gfx1201", 32, True, False), name="gfx1201"),
+            subtest(("gfx1201", 64, False, False), name="gfx1201_wave64"),
+            subtest(("gfx90a", 64, False, False), name="gfx90a"),
+        ],
+    )
+    def test_flex_device_arches(self, arch, warp_size, flex, gfx950):
+        """The forward and fused backward take every arch flykernels targets
+        at its wave size; the split backward takes gfx950 only."""
+        from torch._inductor.codegen.flydsl import flydsl_scheduling
+
+        device = torch.device("cuda", 0)
+        with (
+            mock.patch.object(
+                flex_flydsl_attention.flydsl_kernels,
+                "unavailable_reason",
+                return_value="",
+            ),
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(
+                torch.cuda,
+                "get_device_properties",
+                return_value=SimpleNamespace(warp_size=warp_size),
+            ),
+            mock.patch.object(
+                flydsl_scheduling, "_get_flydsl_device_arch", return_value=arch
+            ),
+        ):
+            self.assertEqual(flex_flydsl_attention._is_flex_device(device), flex)
+            self.assertEqual(flex_flydsl_attention._is_gfx950_device(device), gfx950)
+
     @parametrize(
         "option,value,error",
         [

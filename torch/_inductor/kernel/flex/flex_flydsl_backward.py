@@ -41,10 +41,12 @@ from .flex_flydsl_attention import (
     _create_dense_metadata,
     _empty_full_blocks,
     _expr,
+    _flex_device_reason,
     _FLYDSL_DTYPES,
     _get_score_mod_config,
     _get_supported_bhsd_stride,
     _head_dim_reason,
+    _is_flex_device,
     _is_gfx950_device,
     _mask_program,
     _mod_inputs,
@@ -128,8 +130,8 @@ def _early_fallback_reason(
     ``check_dq_workspace=False`` skips the fused kernel's dQ workspace limit,
     which the split backward does not need."""
     device = query.get_device()
-    if device is None or device.type != "cuda" or not _is_gfx950_device(device):
-        return "FlyDSL flex bwd requires ROCm gfx950 and the FlyDSL runtime"
+    if device is None or device.type != "cuda" or not _is_flex_device(device):
+        return f"FlyDSL flex bwd {_flex_device_reason()}"
     if query.get_dtype() not in _FLYDSL_DTYPES:
         return f"FlyDSL flex bwd supports BF16 and FP16 only, got {query.get_dtype()}"
     if not is_trivial_score_graph(fw_subgraph.graph_module):
@@ -253,8 +255,8 @@ def _get_flydsl_flex_attention_backward_config(
         return None, reason
     mask_buffer_count = 0 if mask is None else mask.buffer_count
     device = query.get_device()
-    if device is None or device.type != "cuda" or not _is_gfx950_device(device):
-        return refuse("requires ROCm gfx950 and the FlyDSL runtime")
+    if device is None or device.type != "cuda" or not _is_flex_device(device):
+        return refuse(_flex_device_reason())
     if joint_outputs is None:
         if not is_trivial_score_graph(fw_subgraph.graph_module):
             return refuse("supports identity score_mod only")
