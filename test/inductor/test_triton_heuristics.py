@@ -19,6 +19,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     runOnRocm,
     skipIfRocm,
+    subtest,
 )
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
@@ -36,6 +37,8 @@ except ImportError:
     raise unittest.SkipTest("requires triton")  # noqa: B904
 
 from torch._inductor import config
+from torch._inductor.heuristics.triton_codegen.pointwise import _GFX1250_POINTWISE_2D
+from torch._inductor.heuristics.triton_codegen.reduction import _GFX1250_REDUCTION
 from torch._inductor.runtime.hints import (
     AttrsDescriptorWrapper,
     AutotuneHint,
@@ -60,8 +63,10 @@ from torch._inductor.runtime.triton_heuristics import (
     check_autotune_cache,
     DEFER,
     make_matmul_triton_config,
+    pointwise,
     template,
     triton_config,
+    triton_config_reduction,
 )
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import fresh_cache
@@ -1689,6 +1694,117 @@ class TestMakeLaunchersMemory(TestCase):
             gc.enable()
 
         self.assertEqual(len(fake_self.launchers), 1)
+
+
+@instantiate_parametrized_tests
+class TestGfx1250MeasuredConfigs(TestCase):
+    """The measured gfx1250 configs apply only on gfx1250 under max-autotune."""
+
+    @staticmethod
+    def _triton_meta(cc):
+        return {
+            "device": DeviceProperties(
+                type="hip", index=0, multi_processor_count=256, cc=cc, warp_size=32
+            )
+        }
+
+    @parametrize(
+        "cc, max_autotune, uses_table",
+        [
+            subtest(("gfx1250-strict", True, True), name="gfx1250_strict"),
+            subtest(
+                ("gfx1250-strict", False, False),
+                name="gfx1250_strict_without_max_autotune",
+            ),
+            subtest(("gfx942", True, False), name="gfx942"),
+        ],
+    )
+    @runOnRocm
+    def test_pointwise_2d_table(self, cc, max_autotune, uses_table):
+        size_hints = {"y": 2**12, "x": 2**12}
+        configs = pointwise(
+            size_hints,
+            triton_meta=self._triton_meta(cc),
+            inductor_meta={"max_autotune_pointwise": max_autotune},
+            return_configs=True,
+        )
+        table = [
+            triton_config(
+                size_hints,
+                xblock,
+                yblock,
+                num_warps=num_warps,
+                num_stages=1,
+                warp_size=32,
+            )
+            for xblock, yblock, num_warps in _GFX1250_POINTWISE_2D
+        ]
+        if uses_table:
+            self.assertEqual(configs, table)
+        else:
+            self.assertNotEqual(configs, table)
+
+    @parametrize(
+        "cc, max_autotune, uses_table",
+        [
+            subtest(("gfx1250-strict", True, True), name="gfx1250_strict"),
+            subtest(
+                ("gfx1250-strict", False, False),
+                name="gfx1250_strict_without_max_autotune",
+            ),
+            subtest(("gfx942", True, False), name="gfx942"),
+        ],
+    )
+    @runOnRocm
+    def test_reduction_table(self, cc, max_autotune, uses_table):
+        size_hints = {"x": 2**14, "r0_": 2**14}
+        configs = _reduction_configs(
+            size_hints=size_hints,
+            inductor_meta={"max_autotune": max_autotune},
+            triton_meta=self._triton_meta(cc),
+        )
+        table = [
+            triton_config_reduction(
+                size_hints,
+                xblock,
+                rblock,
+                num_warps=num_warps,
+                num_stages=1,
+                warp_size=32,
+            )
+            for xblock, rblock, num_warps in _GFX1250_REDUCTION
+        ]
+        if uses_table:
+            self.assertEqual(configs, table)
+        else:
+            self.assertNotEqual(configs, table)
+
+    @runOnRocm
+    def test_in_place_reduction_keeps_an_element_per_thread(self):
+        # At r0_ 128, the (1, 1024, 8) entry becomes 128 elements on 256 threads.
+        size_hints = {"x": 2**14, "r0_": 128}
+        triton_meta = self._triton_meta("gfx1250-strict")
+        blocks = [
+            c.kwargs
+            for c in _reduction_configs(
+                size_hints=size_hints,
+                inductor_meta={"max_autotune": True},
+                triton_meta=triton_meta,
+            )
+        ]
+        in_place_blocks = [
+            c.kwargs
+            for c in _reduction_configs(
+                size_hints=size_hints,
+                inductor_meta={
+                    "max_autotune": True,
+                    "mutated_arg_names": ["in_out_ptr0"],
+                },
+                triton_meta=triton_meta,
+            )
+        ]
+        self.assertIn({"XBLOCK": 1, "R0_BLOCK": 128}, blocks)
+        self.assertNotIn({"XBLOCK": 1, "R0_BLOCK": 128}, in_place_blocks)
 
 
 if __name__ == "__main__":
