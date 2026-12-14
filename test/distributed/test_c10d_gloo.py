@@ -59,7 +59,7 @@ from torch.testing._internal.common_utils import (
     retry_on_connect_failures,
     run_tests,
     skip_but_pass_in_sandcastle,
-    skipIfRocm,
+    skipIfRocmVersionLessThan,
     TestCase,
 )
 
@@ -536,9 +536,9 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
 
     @skip_if_lt_x_gpu(2)
     @requires_gloo()
-    @skipIfRocm(
-        msg="CLR execution-lock busy wait, see https://github.com/ROCm/rocm-systems/issues/11678"
-    )
+    # CLR held the stream execution lock across hipStreamSynchronize's CPU wait
+    # (ROCm/rocm-systems#11678); fixed in ROCm 10.3 by ROCm/rocm-systems#13532.
+    @skipIfRocmVersionLessThan((10, 3))
     def test_broadcast_stress_cuda(self):
         inputs = [
             torch.tensor([i * self.world_size + self.rank]).cuda() for i in range(1000)
@@ -707,9 +707,9 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
 
     @skip_if_lt_x_gpu(2)
     @requires_gloo()
-    @skipIfRocm(
-        msg="CLR execution-lock busy wait, see https://github.com/ROCm/rocm-systems/issues/11678"
-    )
+    # CLR held the stream execution lock across hipStreamSynchronize's CPU wait
+    # (ROCm/rocm-systems#11678); fixed in ROCm 10.3 by ROCm/rocm-systems#13532.
+    @skipIfRocmVersionLessThan((10, 3))
     def test_allreduce_stress_cuda(self):
         inputs = [torch.tensor([i + self.rank]).cuda() for i in range(1000)]
         self._test_allreduce_stress(inputs)
@@ -1308,9 +1308,9 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
     )
     @skip_if_lt_x_gpu(2)
     @requires_gloo()
-    @skipIfRocm(
-        msg="CLR execution-lock busy wait, see https://github.com/ROCm/rocm-systems/issues/11678"
-    )
+    # CLR held the stream execution lock across hipStreamSynchronize's CPU wait
+    # (ROCm/rocm-systems#11678); fixed in ROCm 10.3 by ROCm/rocm-systems#13532.
+    @skipIfRocmVersionLessThan((10, 3))
     def test_scatter_stress_cuda(self):
         inputs = [
             [torch.tensor([i + self.rank]) for _ in range(self.world_size)]
@@ -1486,9 +1486,9 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
         self._test_gather_stress(inputs, lambda t: t.clone())
 
     @skip_if_lt_x_gpu(2)
-    @skipIfRocm(
-        msg="CLR execution-lock busy wait, see https://github.com/ROCm/rocm-systems/issues/11678"
-    )
+    # CLR held the stream execution lock across hipStreamSynchronize's CPU wait
+    # (ROCm/rocm-systems#11678); fixed in ROCm 10.3 by ROCm/rocm-systems#13532.
+    @skipIfRocmVersionLessThan((10, 3))
     @requires_gloo()
     def test_gather_stress_cuda(self):
         inputs = [torch.tensor([i + self.rank]).cuda() for i in range(1000)]
@@ -1625,9 +1625,9 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
 
     @skip_if_lt_x_gpu(2)
     @requires_gloo()
-    @skipIfRocm(
-        msg="CLR execution-lock busy wait, see https://github.com/ROCm/rocm-systems/issues/11678"
-    )
+    # CLR held the stream execution lock across hipStreamSynchronize's CPU wait
+    # (ROCm/rocm-systems#11678); fixed in ROCm 10.3 by ROCm/rocm-systems#13532.
+    @skipIfRocmVersionLessThan((10, 3))
     def test_allgather_stress_cuda(self):
         inputs = [torch.tensor([i + self.rank]).cuda() for i in range(1000)]
         self._test_allgather_stress(inputs, lambda t: t.clone().cuda())
@@ -1816,9 +1816,9 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
 
     @skip_if_lt_x_gpu(2)
     @requires_gloo()
-    @skipIfRocm(
-        msg="CLR execution-lock busy wait, see https://github.com/ROCm/rocm-systems/issues/11678"
-    )
+    # CLR held the stream execution lock across hipStreamSynchronize's CPU wait
+    # (ROCm/rocm-systems#11678); fixed in ROCm 10.3 by ROCm/rocm-systems#13532.
+    @skipIfRocmVersionLessThan((10, 3))
     def test_reduce_stress_cuda(self):
         inputs = [torch.tensor([i + self.rank]).cuda() for i in range(1000)]
         self._test_reduce_stress(inputs)
@@ -1955,9 +1955,9 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
 
     @skip_if_lt_x_gpu(2)
     @requires_gloo()
-    @skipIfRocm(
-        msg="CLR execution-lock busy wait, see https://github.com/ROCm/rocm-systems/issues/11678"
-    )
+    # CLR held the stream execution lock across hipStreamSynchronize's CPU wait
+    # (ROCm/rocm-systems#11678); fixed in ROCm 10.3 by ROCm/rocm-systems#13532.
+    @skipIfRocmVersionLessThan((10, 3))
     def test_block_current_stream_cuda(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         pg = self._create_process_group_gloo(
@@ -2111,9 +2111,9 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
 
     @skip_if_lt_x_gpu(2)
     @requires_gloo()
-    @skipIfRocm(
-        msg="CLR execution-lock busy wait, see https://github.com/ROCm/rocm-systems/issues/11678"
-    )
+    # CLR held the stream execution lock across hipStreamSynchronize's CPU wait
+    # (ROCm/rocm-systems#11678); fixed in ROCm 10.3 by ROCm/rocm-systems#13532.
+    @skipIfRocmVersionLessThan((10, 3))
     def test_alltoall_stress_cuda(self):
         inputs = [
             [torch.tensor([i * self.world_size + j]) for j in range(self.world_size)]
