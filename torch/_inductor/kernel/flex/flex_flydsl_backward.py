@@ -236,7 +236,7 @@ def _get_flydsl_flex_attention_backward_config(
     dq_slot_limit: int | None = None,
     gradient_sources: Sequence[TensorBox] | None = None,
 ) -> tuple[_FusedBackward | None, str]:
-    """The fused backward (see ``flykernels.flex_attention.interface``),
+    """The fused backward (see ``roc_dsl_kernels.flex_attention.interface``),
     planned on the symbolic shapes; the kernels plan it again at runtime.
     dQ, dK and dV follow ``gradient_sources``' layouts, by default Q, K and V's
     (see ``_gradient_layouts``). With
@@ -396,7 +396,7 @@ def _get_flydsl_split_backward_config(
     scale,
 ) -> tuple[Any, str]:
     """The split dQ and dK/dV kernels' config (see
-    ``flykernels.flex_attention.interface.split_backward_config``)."""
+    ``roc_dsl_kernels.flex_attention.interface.split_backward_config``)."""
     if not _is_gfx950_device(query.get_device()):
         return None, "requires gfx950"
     if not is_trivial_score_graph(fw_subgraph.graph_module):
@@ -771,7 +771,7 @@ def create_flydsl_flex_attention_backward_kernel(
     config = choice.config
     if (
         unfilled_metadata
-        and config.mask_traversal != flydsl_kernels.bwd_utils.MASK_TRAVERSAL_UNMASKED
+        and config.mask_traversal != flydsl_kernels.interface.MASK_TRAVERSAL_UNMASKED
     ):
         raise AssertionError("FlyDSL backward would read unfilled block lists")
     freeze_irnodes(

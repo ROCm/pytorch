@@ -35,7 +35,7 @@ from ...ir import ComputedBuffer, InputBuffer
 from ...virtualized import V
 from ..common import CSE, CSEVariable, IndentedBuffer, PythonPrinter, ValueRanges
 from .flydsl_kernel import FlyDSLTemplateKernel
-from .flydsl_ops import FlyDSLOps, FlyDSLValue, RUNTIME_ALIAS, RUNTIME_MODULE
+from .flydsl_ops import FlyDSLValue, ModOps, RUNTIME_ALIAS, RUNTIME_MODULE
 from .flydsl_template import FlyDSLTemplate
 
 
@@ -83,13 +83,9 @@ class FlyDSLCSEVariable(CSEVariable):
         return str(self.name)
 
 
-# Mods compute in 32 bits, so casts to these would silently narrow.
-_WIDE_DTYPES = (torch.int64, torch.uint32, torch.uint64, torch.float64)
-
-
-class FlyDSLModOps(FlyDSLOps):
-    """The pointwise ops of flex mods, which compute floats in f32, integers in
-    i32 (narrower ones wrap to their range) and booleans in i1."""
+class FlyDSLModOps(ModOps):
+    """The pointwise ops of flex mods, on the family's mod policy (floats in
+    f32, integers in i32, booleans in i1), emitted into the template kernel."""
 
     def emit(self, line: str, dtype: torch.dtype) -> Any:
         kernel = getattr(V, "kernel", None)
@@ -98,49 +94,6 @@ class FlyDSLModOps(FlyDSLOps):
         return kernel.cse.generate(
             kernel.body, line, dtype=dtype, bounds=ValueRanges.unknown()
         )
-
-    def compute_dtype(self, dtype: torch.dtype) -> torch.dtype:
-        if dtype is torch.bool:
-            return dtype
-        return torch.float32 if dtype.is_floating_point else torch.int32
-
-    def constant(self, value: Any, dtype: torch.dtype) -> Any:
-        info = torch.iinfo(torch.int32)
-        if (
-            not dtype.is_floating_point
-            and dtype is not torch.bool
-            and not info.min <= int(value) <= info.max
-        ):
-            raise NotImplementedError(
-                f"score_mod int constant {value} does not fit the int32 the mods "
-                "compute in"
-            )
-        return super().constant(value, dtype)
-
-    def _check_width(self, dtype: torch.dtype) -> None:
-        if dtype in _WIDE_DTYPES:
-            raise NotImplementedError(
-                f"FlyDSL flex score_mods compute in 32 bits; got a cast to {dtype}"
-            )
-
-    def to_dtype(
-        self,
-        x: Any,
-        dtype: torch.dtype,
-        src_dtype: torch.dtype | None = None,
-        use_compute_types: bool = True,
-    ) -> Any:
-        self._check_width(dtype)
-        x = super().to_dtype(x, dtype, src_dtype, use_compute_types)
-        return self.cast(x, self.compute_dtype(dtype))
-
-    def to_dtype_bitcast(
-        self, x: Any, dtype: torch.dtype, src_dtype: torch.dtype
-    ) -> Any:
-        self._check_width(dtype)
-        self._check_width(src_dtype)
-        x = super().to_dtype_bitcast(x, dtype, src_dtype)
-        return self.cast(x, self.compute_dtype(dtype))
 
     def index_expr(self, expr: sympy.Expr, dtype: torch.dtype) -> Any:
         rendered = V.kernel.kexpr(V.kernel.rename_indexing(expr))

@@ -319,7 +319,7 @@ def _get_mask_program_config(
             mask_graph.graph_module,
             mask_mod_other_buffers,
             static_extents=captures + (block_states is not None)
-            >= flydsl_kernels.bwd_utils.MAX_DIRECT_CAPTURES,
+            >= flydsl_kernels.interface.MAX_DIRECT_CAPTURES,
             attention_sizes=()
             if query is None or key is None
             else (query.get_size()[0], query.get_size()[2], key.get_size()[2]),
@@ -376,7 +376,7 @@ def _get_score_mod_config(subgraph, score_mod_other_buffers, query, mask_buffer_
         if not isinstance(buffer, sympy.Expr)
     ]
     capture_table = (
-        mask_buffer_count + len(tensors) > flydsl_kernels.bwd_utils.MAX_DIRECT_CAPTURES
+        mask_buffer_count + len(tensors) > flydsl_kernels.interface.MAX_DIRECT_CAPTURES
     )
     # Capture table entries have static extents; direct captures read theirs
     # from the runtime layout.
@@ -539,8 +539,7 @@ def _prepare_score_mod_captures(tensors, device):
 
 def _flex_arch_wave_sizes() -> dict[str, int]:
     """The wave size of each arch the FlyDSL FlexAttention kernels target."""
-    target = flydsl_kernels.target
-    return getattr(target, "ARCH_WAVE_SIZES", {target.FLEX_ARCH: target.WAVE_SIZE})
+    return flydsl_kernels.interface.ARCH_WAVE_SIZES
 
 
 def _device_arch_matches(device, archs) -> bool:
@@ -558,12 +557,12 @@ def _device_arch_matches(device, archs) -> bool:
 
 
 def _is_gfx950_device(device) -> bool:
-    return _device_arch_matches(device, (flydsl_kernels.target.FLEX_ARCH,))
+    return _device_arch_matches(device, (flydsl_kernels.interface.FLEX_ARCH,))
 
 
 def _is_flex_device(device) -> bool:
     """Whether the forward and fused backward run on ``device``: gfx950, or
-    an arch flykernels' portable kernels build for (gfx942, gfx1201)."""
+    an arch roc-dsl-kernels' portable kernels build for (gfx942, gfx1201)."""
     return _device_arch_matches(device, tuple(_flex_arch_wave_sizes()))
 
 
@@ -573,7 +572,7 @@ def _flex_device_reason() -> str:
 
 def _target_limits(node) -> Any:
     """The ``TargetLimits`` of ``node``'s device."""
-    return flydsl_kernels.target.target_limits(node.get_device())
+    return flydsl_kernels.interface.target_limits(node.get_device())
 
 
 def _bhsd_spec(node, sequence_length, size=None, stride=None):
@@ -635,7 +634,7 @@ def _mask_program(mask_graph, mask_mod_other_buffers, block_states, query, key):
     if not mask_config["MASK_PROGRAM"] and not mask_config["MASK_BUFFER_COUNT"]:
         return None, ""
     return (
-        flydsl_kernels.mask_compiler.MaskProgram(
+        flydsl_kernels.interface.MaskProgram(
             mask_config["MASK_PROGRAM"],
             mask_config["MASK_PROGRAM_OUTPUT"],
             mask_config["MASK_BUFFER_SHAPES"],
@@ -688,7 +687,7 @@ def _get_flydsl_forward_config(
     block_mask_is_dense=False,
 ):
     """``(config, options, mask, score_mod_inputs, reason)`` of a forward
-    ``variant`` (see ``flykernels.flex_attention.interface``), planned on
+    ``variant`` (see ``roc_dsl_kernels.flex_attention.interface``), planned on
     the symbolic shapes; the kernels plan it again at runtime.
 
     ``kv_head_dims``: the stored K/V widths, read in place at ``query``'s
@@ -1032,7 +1031,7 @@ def _prepare_block_mask(
     merge_decode_heads=True,
 ):
     """The block lists, block sizes and ``_BlockStates`` (or None) the kernels
-    read: ``flykernels.flex_attention.block_mask.prepare_block_mask``,
+    read: ``roc_dsl_kernels.flex_attention.interface.prepare_block_mask``,
     traced into the graph since the lists are runtime inputs."""
     from torch.fx.experimental.proxy_tensor import make_fx
 
@@ -1053,7 +1052,7 @@ def _prepare_block_mask(
     result = {}
 
     def prepare(query, key, *lists):
-        prepared = flydsl_kernels.block_mask.prepare_block_mask(
+        prepared = flydsl_kernels.interface.prepare_block_mask(
             query,
             key,
             *lists,
@@ -1206,7 +1205,7 @@ def create_flydsl_flex_attention_kernel(
             _require_bhsd_stride(node, broadcast_batch=True) for node in (key, value)
         )
         one_launch = (
-            flydsl_kernels.plan.forward_value_slice(*padded_dims, _target_limits(query))
+            flydsl_kernels.interface.forward_value_slice(*padded_dims, _target_limits(query))
             == padded_dims[1]
         )
         if one_launch and all(
