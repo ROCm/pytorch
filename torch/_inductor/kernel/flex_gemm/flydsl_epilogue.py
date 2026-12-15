@@ -1,7 +1,7 @@
-"""Fuse FlexGEMM epilogues into the gfx950 FlyDSL GEMM of flykernels.
+"""Fuse FlexGEMM epilogues into the gfx950 FlyDSL GEMM of roc-dsl-kernels.
 
 The kernel, its configs and the device helpers generated epilogues call live in
-``flykernels.flex_gemm`` (see ``flydsl_kernels``); this lowering checks the GEMM
+``roc_dsl_kernels.flex_gemm`` (see ``flydsl_kernels``); this lowering checks the GEMM
 there, generates the epilogue and emits a template that runs the kernel through
 its interface. The kernel stages each output tile through LDS in the GEMM
 output dtype, after which every thread holds vectors of ``VEC`` consecutive
@@ -903,12 +903,12 @@ def _flydsl_rejection(plan: EpiloguePlan) -> str | None:
         return "varlen-M grouped_mm epilogues cannot group rows, which span its groups"
     if plan.grouping.axis == 0:
         rows = plan.m if plan.batch is None else plan.main_inputs[0].get_size()[-2]
-        if group > flydsl_kernels.plan.WAVE_SIZE:
-            return f"row groups must be at most {flydsl_kernels.plan.WAVE_SIZE} rows"
+        if group > flydsl_kernels.interface.WAVE_SIZE:
+            return f"row groups must be at most {flydsl_kernels.interface.WAVE_SIZE} rows"
         if not sizevars.guard_or_false(sympy.Eq(sympy.Mod(rows, group), 0)):
             return "the GEMM's rows must be a multiple of the row group"
         group = 1
-    max_vec = flydsl_kernels.plan.MAX_STORE_VECTOR
+    max_vec = flydsl_kernels.interface.MAX_STORE_VECTOR
     if group > max_vec and (group & (group - 1) or group > 64 * max_vec):
         return (
             f"groups wider than {max_vec} columns must be a power of two of at "
@@ -960,7 +960,7 @@ def _meets_requirements(plan: EpiloguePlan, problem: Any, config: Any) -> bool:
     the graph no more than any choice would; a minimum K is per config, so
     configs needing one run only static K."""
     sizevars = V.graph.sizevars
-    requirements = flydsl_kernels.plan.requirements(problem, config)
+    requirements = flydsl_kernels.interface.requirements(problem, config)
     k = plan.main_inputs[0].get_size()[-1]
     k = k * (problem.k // sizevars.optimization_hint(k))  # two fp4 per byte
     rows = plan.m if plan.batch is None else plan.main_inputs[0].get_size()[-2]
@@ -1030,7 +1030,7 @@ def _flydsl_choices(
 ) -> list[Any]:
     exhaustive = autotune and config.max_autotune_gemm_search_space == "EXHAUSTIVE"
     try:
-        choices = flydsl_kernels.plan.choices(
+        choices = flydsl_kernels.interface.choices(
             problem,
             group=plan.grouping.group,
             axis=plan.grouping.axis,
@@ -1211,7 +1211,7 @@ def lower_flydsl_flex_gemm(
     """Lower a FLYDSL FlexGEMM with its epilogue fused.
 
     ``config_constraints`` (the ``config`` kernel option) requires
-    ``flykernels.flex_gemm.plan.GemmConfig`` fields to take given values.
+    ``roc_dsl_kernels.flex_gemm.interface.GemmConfig`` fields to take given values.
 
     Returns the lowered outputs, or a string saying why it cannot be fused;
     nothing is added to the graph in that case.

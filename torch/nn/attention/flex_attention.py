@@ -399,7 +399,7 @@ class FlexKernelOptions(TypedDict, total=False):
         - "TRITON_DECODE": Triton flex_decoding kernel, only available for short sequence lengths with specific configurations
         - "FLASH": Experimental: Flash Attention kernel (cute-dsl), user needs to have flash installed
         - "FLYDSL": Experimental FlyDSL forward and backward kernels for bf16/fp16
-          on ROCm gfx950, requiring the optional ``flydsl`` and ``flykernels`` packages;
+          on ROCm gfx950, requiring the optional ``flydsl`` and ``roc-dsl-kernels`` packages;
           see the note below.
 
     A tuple such as ``("FLYDSL", "TRITON")`` lets FLYDSL fall back to the next

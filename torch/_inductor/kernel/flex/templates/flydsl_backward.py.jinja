@@ -1,9 +1,9 @@
-from flykernels.flex_attention.interface import (
+from roc_dsl_kernels.flex_attention.interface import (
     Backward,
     BackwardOptions,
     ScoreMod,
 )
-from flykernels.flex_attention.mask_compiler import MaskProgram
+from roc_dsl_kernels.flex_attention.interface import MaskProgram
 from torch._inductor.runtime.flydsl_cache import (
     flydsl_runtime_layout_arg,
     precompile_flydsl_template,

@@ -185,7 +185,7 @@ class SystemVersionInfo(TypedDict, total=False):
     triton: str | None
     cuda: str
     hip: str | None
-    flykernels: str
+    roc_dsl_kernels: str
 
 
 class SystemCacheInfo(TypedDict, total=False):
@@ -360,25 +360,17 @@ def triton_key() -> str | None:
 
 
 @functools.cache
-def flykernels_key() -> str | None:
-    """A hash of the installed flykernels sources, or None without them.
+def roc_dsl_kernels_key() -> str | None:
+    """roc-dsl-kernels' hash of its sources, or None without it.
 
-    FlyDSL FlexAttention lowers through flykernels' planning, so a cached graph
-    holds choices an upgraded flykernels may make differently.
+    FlyDSL FlexAttention lowers through roc-dsl-kernels' planning, so a cached graph
+    holds choices an upgraded roc-dsl-kernels may make differently.
     """
     try:
-        spec = importlib.util.find_spec("flykernels")
-    except (ImportError, ValueError):
+        from roc_dsl_kernels import source_key
+    except ImportError:
         return None
-    if spec is None or not spec.submodule_search_locations:
-        return None
-    digest = hashlib.sha256()
-    for location in spec.submodule_search_locations:
-        root = Path(location)
-        for path in sorted(root.rglob("*.py")):
-            digest.update(str(path.relative_to(root)).encode())
-            digest.update(path.read_bytes())
-    return digest.hexdigest()
+    return source_key()
 
 
 class CacheBase:
@@ -402,8 +394,8 @@ class CacheBase:
                 device_info["name"] = device_properties.gcnArchName
                 device_info["xcc_count"] = getattr(device_properties, "xcc_count", None)
                 version_info["hip"] = torch.version.hip
-                if flykernels := flykernels_key():
-                    version_info["flykernels"] = flykernels
+                if roc_dsl_kernels := roc_dsl_kernels_key():
+                    version_info["roc_dsl_kernels"] = roc_dsl_kernels
             hash_input["device"] = device_info
         except (AssertionError, RuntimeError):
             # If CUDA is not installed, omit CUDA/HIP-specific device information.

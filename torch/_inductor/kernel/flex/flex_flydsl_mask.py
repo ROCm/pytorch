@@ -87,7 +87,7 @@ def prepare_flydsl_mask_captures(
             index < len(placeholders)
             and placeholders[index].users
             and is_int_capture(placeholders[index], buffer)
-            and not flydsl_kernels.mask_compiler.is_size_arithmetic(
+            and not flydsl_kernels.interface.is_size_arithmetic(
                 V.graph.sizevars.simplify(buffer), sizes
             )
         ):
@@ -125,8 +125,8 @@ def lower_flydsl_mask_graph(
     attention_sizes=(),
 ):
     """``(program, "")`` for a mask_mod graph, or ``(None, reason)``; see
-    ``flykernels.flex_attention.mask_compiler.compile_mask_graph``."""
-    compiler = flydsl_kernels.mask_compiler
+    ``roc_dsl_kernels.flex_attention.interface.compile_mask_graph``."""
+    compiler = flydsl_kernels.interface
     captures = []
     for buffer in mask_mod_other_buffers:
         if _is_size(buffer):
@@ -153,4 +153,4 @@ def lower_flydsl_mask_graph(
 
 
 def add_block_states(program, **kwargs):
-    return flydsl_kernels.mask_compiler.add_block_states(program, **kwargs)
+    return flydsl_kernels.interface.add_block_states(program, **kwargs)

@@ -2,10 +2,10 @@ import os
 
 from flydsl.expr import range_constexpr
 
-from flykernels import pointwise as fpw
-from flykernels.flex_gemm import epilogue_runtime as fge
-from flykernels.flex_gemm.interface import Epilogue, EpilogueArg, FlexGemm
-from flykernels.flex_gemm.plan import GemmConfig, Problem
+from roc_dsl_kernels.device import pointwise as fpw
+from roc_dsl_kernels.flex_gemm import epilogue_runtime as fge
+from roc_dsl_kernels.flex_gemm.interface import Epilogue, EpilogueArg, FlexGemm
+from roc_dsl_kernels.flex_gemm.interface import GemmConfig, Problem
 from torch._inductor.runtime.flydsl_cache import (
     configure_flydsl_cache_dir,
     run_cached_flydsl,

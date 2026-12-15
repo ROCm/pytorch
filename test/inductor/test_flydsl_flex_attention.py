@@ -21,11 +21,11 @@ import torch
 
 
 try:
-    import flykernels.flex_attention  # noqa: F401
+    import roc_dsl_kernels.flex_attention  # noqa: F401
 except ImportError:
     if __name__ == "__main__":
         sys.exit(0)
-    raise unittest.SkipTest("requires flykernels.flex_attention")  # noqa: B904
+    raise unittest.SkipTest("requires roc_dsl_kernels.flex_attention")  # noqa: B904
 
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._dynamo.utils import counters
@@ -930,7 +930,7 @@ def _with_listed_blocks(block_mask):
 @contextlib.contextmanager
 def _as_gfx950():
     """Lower as for a full gfx950, whatever the current device reports."""
-    from flykernels.flex_attention.target import GFX950_LIMITS
+    from roc_dsl_kernels.flex_attention.interface import GFX950_LIMITS
 
     with (
         mock.patch.object(
@@ -1150,7 +1150,7 @@ class TestFlyDSLFlexAttentionBackend(TestCase):
 
     @parametrize("available", [True, False])
     @torch._inductor.config.patch({"fx_graph_cache": False})
-    def test_backend_tuple_falls_back_without_flykernels(self, device, available):
+    def test_backend_tuple_falls_back_without_roc_dsl_kernels(self, device, available):
         query, key, value = (t.requires_grad_() for t in _make_qkv(device=device))
         reason = None if available else "requires the optional dependency"
 
@@ -1237,7 +1237,7 @@ class TestFlyDSLFlexAttentionConfig(TestCase):
         ],
     )
     def test_flex_device_arches(self, arch, warp_size, flex, gfx950):
-        """The forward and fused backward take every arch flykernels targets
+        """The forward and fused backward take every arch roc-dsl-kernels targets
         at its wave size; the split backward takes gfx950 only."""
         from torch._inductor.codegen.flydsl import flydsl_scheduling
 
@@ -1468,11 +1468,11 @@ class TestFlyDSLFlexAttentionConfig(TestCase):
                 compiled(query, key, value)
 
     def test_split_kv_limit_matches_plan(self):
-        from flykernels.flex_attention.plan import _MAX_KV_SPLITS
+        from roc_dsl_kernels.flex_attention.interface import MAX_KV_SPLITS
 
         from torch.nn.attention.flex_attention import _FLYDSL_MAX_KV_SPLITS
 
-        self.assertEqual(_FLYDSL_MAX_KV_SPLITS, _MAX_KV_SPLITS)
+        self.assertEqual(_FLYDSL_MAX_KV_SPLITS, MAX_KV_SPLITS)
 
     def test_flydsl_options_dropped_for_other_backends(self):
         from torch.nn.attention.flex_attention import _check_flydsl_options
@@ -1543,7 +1543,7 @@ class TestFlyDSLFlexAttentionConfig(TestCase):
                     tuple(stride) if expected else None,
                 )
             self.assertEqual(
-                flydsl_kernels.interface._is_contiguous(
+                flydsl_kernels.interface.is_contiguous(
                     flydsl_kernels.interface.TensorSpec(shape, stride, torch.int32)
                 ),
                 metadata,
@@ -1645,8 +1645,8 @@ class TestFlyDSLFlexAttentionConfig(TestCase):
 
     @parametrize("block_list", [False, True])
     def test_symbolic_sizes_reach_the_backward_at_runtime(self, block_list):
-        from flykernels.flex_attention.plan import backward_plan
-        from flykernels.flex_attention.target import GFX950_LIMITS
+        from roc_dsl_kernels.flex_attention.interface import backward_plan
+        from roc_dsl_kernels.flex_attention.interface import GFX950_LIMITS
 
         graph, (batch, seq_q, seq_kv) = _symbolic_graph(3, 1000, 1500)
         inputs = _symbolic_forward_inputs(batch, seq_q, seq_kv)
@@ -1753,17 +1753,17 @@ class TestFlyDSLFlexAttentionConfig(TestCase):
             )
         allocate.assert_not_called()
 
-    def test_missing_flykernels_error_says_to_install_it(self):
+    def test_missing_roc_dsl_kernels_error_says_to_install_it(self):
         flydsl_kernels.unavailable_reason.cache_clear()
         try:
             with (
                 mock.patch.object(flydsl_utils, "runtime_available", return_value=True),
-                mock.patch.dict(sys.modules, {"flykernels.flex_attention": None}),
+                mock.patch.dict(sys.modules, {"roc_dsl_kernels.flex_attention": None}),
             ):
                 reason = flydsl_kernels.unavailable_reason()
         finally:
             flydsl_kernels.unavailable_reason.cache_clear()
-        self.assertIn("pip install flykernels", reason)
+        self.assertIn("pip install roc-dsl-kernels", reason)
         self.assertIn(reason, flydsl_kernels.unavailable_error(reason))
 
     def test_backend_tuple_drops_unavailable_flydsl_with_warning(self):
@@ -1774,9 +1774,9 @@ class TestFlyDSLFlexAttentionConfig(TestCase):
         options = {"BACKEND": ("FLYDSL", "TRITON"), "FLYDSL_SPLIT_KV": True}
         with (
             mock.patch.object(
-                flydsl_kernels, "unavailable_reason", return_value="no flykernels"
+                flydsl_kernels, "unavailable_reason", return_value="no roc-dsl-kernels"
             ),
-            self.assertWarnsRegex(UserWarning, "dropping FLYDSL.*no flykernels"),
+            self.assertWarnsRegex(UserWarning, "dropping FLYDSL.*no roc-dsl-kernels"),
         ):
             sanitized, backend = _sanitize_kernel_options_for_triton(options)
         self.assertEqual((sanitized, backend), ({}, "TRITON"))
@@ -2852,7 +2852,7 @@ _BIAS_NUMEL = 2 * 4 * 256 * 256
 
 class TestFlyDSLFlexModCodegen(TestCase):
     def test_ops_call_existing_runtime_functions(self):
-        from flykernels import pointwise
+        from roc_dsl_kernels.device import pointwise
 
         from torch._inductor.codegen.flydsl import flydsl_flex_kernel, flydsl_ops
 
@@ -2861,7 +2861,8 @@ class TestFlyDSLFlexModCodegen(TestCase):
             for direction in ("encode", "decode")
             for fmt in filter(None, flydsl_ops.BYTE_FLOATS.values())
         }
-        for module in (flydsl_ops, flydsl_flex_kernel):
+        printer = inspect.getmodule(flydsl_ops.FlyDSLOps)
+        for module in (printer, flydsl_flex_kernel):
             source = inspect.getsource(module)
             names |= set(re.findall(r"\{RUNTIME_ALIAS\}\.(\w+)\b(?!\{)", source))
             names |= set(re.findall(r'self\._call\("(\w+)"', source))
@@ -2872,31 +2873,18 @@ class TestFlyDSLFlexModCodegen(TestCase):
 
     @unittest.skipIf(
         torch.version.hip is None or not torch.cuda.is_available(),
-        "flykernels is keyed with a ROCm device only",
+        "roc-dsl-kernels is keyed with a ROCm device only",
     )
-    def test_flykernels_sources_key_inductor_caches(self):
-        import importlib.machinery
-        import tempfile
-        from pathlib import Path
+    def test_roc_dsl_kernels_sources_key_inductor_caches(self):
+        import roc_dsl_kernels
 
         from torch._inductor import codecache
 
-        key = codecache.flykernels_key()
-        self.assertIsNotNone(key)
-        self.assertEqual(codecache.CacheBase.get_system()["version"]["flykernels"], key)
-
-        keys = []
-        with tempfile.TemporaryDirectory() as root:
-            spec = importlib.machinery.ModuleSpec("flykernels", None, is_package=True)
-            spec.submodule_search_locations = [root]
-            source = Path(root) / "plan.py"
-            for text in ("A = 1\n", "A = 2\n"):
-                source.write_text(text)
-                codecache.flykernels_key.cache_clear()
-                with mock.patch("importlib.util.find_spec", return_value=spec):
-                    keys.append(codecache.flykernels_key())
-        codecache.flykernels_key.cache_clear()
-        self.assertNotEqual(*keys)
+        key = codecache.roc_dsl_kernels_key()
+        self.assertEqual(key, roc_dsl_kernels.source_key())
+        self.assertEqual(
+            codecache.CacheBase.get_system()["version"]["roc_dsl_kernels"], key
+        )
 
     @parametrize(
         "mod,captures,expected,aux_slots",
@@ -2961,7 +2949,7 @@ class TestFlyDSLFlexModCodegen(TestCase):
     def test_render(self, mod, captures, expected, aux_slots):
         kernel, source = _render_mod(mod, captures)
         self.assertIn("def _score_mod(score, b, h, q_idx, kv_idx, aux):", source)
-        self.assertIn("import flykernels.pointwise as fpw", source)
+        self.assertIn("import roc_dsl_kernels.device.pointwise as fpw", source)
         for snippet in expected:
             self.assertIn(snippet, source)
         self.assertEqual(kernel.aux_slots(), aux_slots)

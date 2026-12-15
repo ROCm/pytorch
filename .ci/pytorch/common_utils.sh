@@ -388,9 +388,9 @@ function install_flydsl() {
   echo "FlyDSL installation complete."
 }
 
-function install_flykernels() {
+function install_roc_dsl_kernels() {
   local commit
-  commit=$(get_pinned_commit flykernels)
+  commit=$(get_pinned_commit roc_dsl_kernels)
   # --no-deps: install_flydsl pins FlyDSL, and pip must not replace the ROCm torch.
   pip_install --no-deps "git+https://github.com/jataylo/flykernels.git@${commit}"
 }
