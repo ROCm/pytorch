@@ -15,6 +15,7 @@
 #include <ATen/TensorOperators.h>
 #include <c10/util/Logging.h>
 #include <c10/util/bit_cast.h>
+#include <c10/util/string_view.h>
 
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/CUDAGraphsUtils.cuh>
@@ -1774,6 +1775,12 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, c10::SymInt, c10::SymInt> _efficient_
     res = at::empty({B, M, num_heads, Kv}, query.options());
     const auto lse_batch_size =
         seqstart_q.has_value() ? seqstart_q->size(0) - 1 : B;
+    const c10::basic_string_view<char> gcn_arch(
+        at::cuda::getCurrentDeviceProperties()->gcnArchName);
+    constexpr int64_t kGfx1250MaxAOTritonBatch = (1LL << 16) - 1;
+    TORCH_CHECK(!(gcn_arch.starts_with("gfx1250") && lse_batch_size > kGfx1250MaxAOTritonBatch),
+                "[_efficient_attention_forward] AOTriton on gfx1250 returns incorrect results for batch > ",
+                kGfx1250MaxAOTritonBatch, ", got batch ", lse_batch_size);
     at::Tensor softmax_lse;
     logsumexp = at::empty(
       {lse_batch_size, num_heads, compute_logsumexp ? max_seqlen_q : 0},
