@@ -399,7 +399,7 @@ pwlf==2.2.1
 #test that import: test_sac_estimator.py
 
 pyDOE==0.9.3
-#Description: imported by pwlf; pydoe 1.0.1+ only ships the lowercase pydoe module
+#Description: imported by pwlf; pydoe 0.9.6+ only ships the lowercase pydoe module
 #Pinned versions: 0.9.3
 #test that import: test_sac_estimator.py, test_sac_ilp.py
 
