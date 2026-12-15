@@ -173,6 +173,11 @@ inline int aotriton_max_hdim() {
     if (arch.starts_with("gfx11")) {
       return 256;
     }
+    // The AOTriton 0.15b gfx1250 image (shared with gfx1250-strict) ships no
+    // hdim > 256 kernels; attn_fwd fails with hipErrorProfilerNotInitialized.
+    if (arch.starts_with("gfx1250")) {
+      return 256;
+    }
 #endif // AOTriton >= 0.11
 #if AOTRITON_VERSION_CURRENT >= AOTRITON_VERSION_INT(0, 9)
     return 512;

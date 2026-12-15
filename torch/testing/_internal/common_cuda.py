@@ -246,14 +246,14 @@ def evaluate_platform_supports_ck_sdpa():
     else:
         return False
 
-# Gate for RDNA 3/3.5, which supports SDPA but up to 256
+# Gate for RDNA 3/3.5 and gfx1250, which support SDPA but up to 256
 def evaluate_platform_sdpa_supports_hdim512():
     if not TEST_WITH_ROCM:
         return True
     if not torch.cuda.is_available():
         return False
     gcn_arch_name = torch.cuda.get_device_properties('cuda').gcnArchName
-    if gcn_arch_name.startswith('gfx11'):
+    if gcn_arch_name.startswith(('gfx11', 'gfx1250')):
         return False
     return True
 
