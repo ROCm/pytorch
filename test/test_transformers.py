@@ -39,6 +39,7 @@ from torch.testing._internal.common_utils import (
     MI350_ARCH,
     NAVI4_ARCH,
     skipIfRocm,
+    skipIfRocmArch,
     skipIfTorchDynamo,
     TEST_FAIRSEQ,
     run_tests,
@@ -4253,6 +4254,7 @@ class TestSDPAAccelerator(NNTestCase):
         )
 
     @onlyCUDA
+    @skipIfRocmArch(("gfx1250",))  # AOTriton gfx1250 varlen output is wrong for batch > 65535
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")
     @tf32_off()
     def test_mem_efficient_varlen_large_batch(self, device):
