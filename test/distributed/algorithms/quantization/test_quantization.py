@@ -15,7 +15,6 @@ from torch.testing._internal.common_distributed import (
     requires_gloo,
     requires_nccl,
     skip_if_lt_x_gpu,
-    skip_if_rocm_multiprocess,
 )
 from torch.testing._internal.common_utils import (
     _restore_fp32_precision,
@@ -115,7 +114,6 @@ if BACKEND == "gloo" or BACKEND == "nccl":
             BACKEND != "nccl", "Only nccl backend supports all_to_all_fp16"
         )
         @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
-        @skip_if_rocm_multiprocess
         def test_all_to_all_fp16(self):
             group = list(range(self.world_size))
             group_id = dist.new_group(range(self.world_size))
@@ -136,7 +134,6 @@ if BACKEND == "gloo" or BACKEND == "nccl":
             BACKEND != "nccl", "Only nccl backend supports all_to_all_fp16"
         )
         @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
-        @skip_if_rocm_multiprocess
         def test_all_to_all_bfp16(self):
             group = list(range(self.world_size))
             group_id = dist.new_group(range(self.world_size))

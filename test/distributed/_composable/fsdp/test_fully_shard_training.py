@@ -69,7 +69,6 @@ from torch.testing._internal.common_utils import (
     MI200_ARCH,
     parametrize,
     run_tests,
-    skipIfRocm,
     skipIfTorchInductor,
     TEST_CUDA_GRAPH,
     TEST_XPU,
@@ -3445,7 +3444,6 @@ class TestFullyShardCudaGraph(FSDPTest):
     def world_size(self) -> int:
         return 2
 
-    @skipIfRocm(msg="https://github.com/pytorch/pytorch/issues/173761")
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
@@ -3488,6 +3486,10 @@ class TestFullyShardCudaGraph(FSDPTest):
         # equivalence check
         with torch.cuda.stream(stream):
             for _ in range(2):
+                # Capture records kernels without running them, so the .grad
+                # left by capture holds uninitialized graph-pool memory; drop it
+                # so the eager reference does not accumulate into it.
+                model.zero_grad(set_to_none=True)
                 replay_input = torch.randn(4, 8, device=device)
                 ref_output = model(replay_input)
                 ref_output.sum().backward()
@@ -3500,9 +3502,7 @@ class TestFullyShardCudaGraph(FSDPTest):
                 self.assertTrue(torch.equal(static_output, ref_output))
                 for graph_grad, ref_grad in zip(static_output_grads, ref_grads):
                     self.assertTrue(torch.equal(graph_grad, ref_grad))
-                model.zero_grad(set_to_none=True)
 
-    @skipIfRocm(msg="https://github.com/pytorch/pytorch/issues/173761")
     @skip_if_lt_x_gpu(2)
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
@@ -3514,7 +3514,6 @@ class TestFullyShardCudaGraph(FSDPTest):
             self._test_manual_backward_finalization_cudagraph,
         )
 
-    @skipIfRocm(msg="https://github.com/pytorch/pytorch/issues/173761")
     @skip_if_lt_x_gpu(2)
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
