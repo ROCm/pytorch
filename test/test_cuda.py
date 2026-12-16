@@ -6559,7 +6559,7 @@ class TestCudaAllocator(TestCase):
             found_it = False
             for seg in ss:
                 for b in seg["blocks"]:
-                    if b["requested_size"] == 311 * 411 * 4:
+                    if b["address"] == x.untyped_storage().data_ptr():
                         self.assertEqual(b["frames"][0]["name"], "foo")
                         found_it = True
             self.assertTrue(found_it)
