@@ -4417,6 +4417,16 @@ def triton_config_tiled_reduction(
     return config
 
 
+def _meets_tma_min_block_sizes(
+    config: Config, tma_min_block_sizes: dict[str, int]
+) -> bool:
+    """Whether each of a config's blocks is at least its TMA minimum block size."""
+    return all(
+        config.kwargs.get(block_type) >= min_block_value
+        for block_type, min_block_value in tma_min_block_sizes.items()
+    )
+
+
 def _maybe_filter_configs_for_tma_restrictions(
     inductor_meta: InductorMeta, configs: list[Config]
 ):
@@ -4455,10 +4465,7 @@ def _maybe_filter_configs_for_tma_restrictions(
         ]
         # Remove configs that will not compile
         for c in configs:
-            if all(
-                c.kwargs.get(block_type) >= min_block_value
-                for block_type, min_block_value in tma_min_block_sizes.items()
-            ):
+            if _meets_tma_min_block_sizes(c, tma_min_block_sizes):
                 new_configs.append(c)
 
         log.debug(
@@ -4530,6 +4537,7 @@ def pointwise(
         hinted_configs,
         tile_hint=tile_hint,
         inductor_meta=inductor_meta,
+        triton_meta=triton_meta,
     )
 
     configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
@@ -4613,7 +4621,7 @@ def _reduction_configs(
     from torch._inductor.heuristics.registry import get_codegen_heuristic
 
     reduction_heuristic = get_codegen_heuristic("reduction", triton_meta["device"].type)
-    configs = reduction_heuristic.get_configs(
+    configs = reduction_heuristic.get_reduction_configs(
         size_hints=size_hints,
         inductor_meta=inductor_meta,
         triton_meta=triton_meta,
