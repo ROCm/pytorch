@@ -1,13 +1,15 @@
 # Build System requirements
 # 1.1.1 is the lower bound; see pyproject.toml for the rationale.
-scikit-build-core>=1.1.1
-setuptools>=77.0.0,<82  # 77.0 is the first release with PEP 639 license-files support
-spin
-cmake>=3.27
-ninja
-numpy
-packaging>=24.2  # required by setuptools>=77 to validate PEP 639 license expressions
-pyyaml
-requests
-typing-extensions>=4.15.0
-pip  # not technically needed, but this makes setup.py invocation work
+scikit-build-core==1.2.0
+setuptools==81.0.0  # 77.0 is the first release with PEP 639 license-files support
+spin==0.19
+cmake==4.5.1
+ninja==1.13.2
+numpy==2.2.6 ; python_version < "3.11"
+numpy==2.4.6 ; python_version == "3.11"
+numpy==2.5.5 ; python_version >= "3.12"
+packaging==26.4  # required by setuptools>=77 to validate PEP 639 license expressions
+pyyaml==6.0.4
+requests==2.34.2
+typing-extensions==4.16.0
+pip==26.2.2  # not technically needed, but this makes setup.py invocation work
