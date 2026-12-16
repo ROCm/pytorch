@@ -30,6 +30,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     skipIfRocm,
+    skipIfRocmArch,
     TEST_CUDA,
     TestCase,
     xfailIfNoAcceleratorTriton,
@@ -40,6 +41,12 @@ from torch.utils._triton import has_triton
 # Upstream Triton enables LLVM real-true16 for Navi3, Navi3.5, Navi4,
 # gfx1250, and gfx1250-strict.
 TRUE16_ARCH = (*NAVI3_ARCH, *NAVI3_5_ARCH, *NAVI4_ARCH, *MI450_ARCH)
+
+# Triton 3.9 enables AMDGPU expert scheduling mode by default on gfx1250, which
+# loses the result of VALU instructions inside tl.inline_asm_elementwise.
+# TRITON_HIP_USE_EXPERT_SCHEDULING=0 makes these tests pass. Eager (hiprtc) is
+# not affected.
+skipCompiledOnGfx1250 = skipIfRocmArch(MI450_ARCH)
 
 
 @dataclass
@@ -336,6 +343,7 @@ class TestInlineAsmElementwise(TestCase):
     @parametrize(
         "case_idx", list(range(len(TEST_CASES))), name_fn=lambda i: TEST_CASE_NAMES[i]
     )
+    @skipCompiledOnGfx1250
     def test_eager_vs_compiled_bitwise(self, case_idx):
         """Verify eager and compiled produce bitwise identical results."""
         tc = TEST_CASES[case_idx]
@@ -426,6 +434,8 @@ class TestInlineAsmElementwise(TestCase):
             )
 
         if tc.compile_only:
+            if evaluate_gfx_arch_within(MI450_ARCH):
+                self.skipTest("Triton expert scheduling breaks inline asm on gfx1250")
             if not has_triton():
                 self.skipTest("torch.compile requires Triton")
             torch._dynamo.reset()
@@ -664,6 +674,7 @@ class TestInlineAsmElementwiseEdgeCases(TestCase):
         self.assertEqual(result, x)
 
     @xfailIfNoAcceleratorTriton
+    @skipCompiledOnGfx1250
     def test_composition_with_pytorch_ops(self):
         def fn(x, y):
             z = x * 2
@@ -749,6 +760,7 @@ class TestInlineAsmElementwiseEdgeCases(TestCase):
         self.assertEqual(nested, x + x)
 
     @xfailIfNoAcceleratorTriton
+    @skipCompiledOnGfx1250
     def test_dynamic_shapes(self):
         def fn(x, y):
             return inline_asm_elementwise(
@@ -774,6 +786,7 @@ class TestInlineAsmElementwiseEdgeCases(TestCase):
 @unittest.skipIf(not TEST_CUDA, "CUDA not available")
 @unittest.skipIf(not SM70OrLater, "Requires SM70+")
 @xfailIfNoAcceleratorTriton
+@skipCompiledOnGfx1250
 class TestInlineAsmPackPadding(TestCase):
     """Test that pack padding works when block size < pack."""
 
