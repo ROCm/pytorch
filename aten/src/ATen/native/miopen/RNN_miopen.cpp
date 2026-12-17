@@ -59,6 +59,8 @@ namespace at::native {
 #include <ATen/miopen/Types.h>
 #include <ATen/miopen/Utils.h>
 
+#include <ATen/hip/HIPGeneratorImpl.h>
+
 #include <ATen/TensorUtils.h>
 
 #include <c10/hip/HIPCachingAllocator.h>
