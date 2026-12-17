@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import atexit
+import concurrent.futures
 import contextlib
 import contextvars
 import ctypes
@@ -2131,6 +2132,9 @@ class PrecompileThreadPool:
 
     def __init__(self, max_workers: int = 4):
         self._executor = _AutotuneThreadPoolExecutor(max_workers=max_workers)
+        # Autotuning futures feed AsyncAutotuner.choice_hash_to_future, so shutdown
+        # must wait for them even when no lowering awaits their timings.
+        self._autotuning_futures: list[Future[Any]] = []
 
     @classmethod
     def get_instance(cls) -> PrecompileThreadPool:
@@ -2145,6 +2149,11 @@ class PrecompileThreadPool:
     def submit(self, fn, *args, **kwargs):
         return self._executor.submit(fn, *args, **kwargs)
 
+    def submit_autotuning(self, fn, *args, **kwargs):
+        future = self.submit(fn, *args, **kwargs)
+        self._autotuning_futures.append(future)
+        return future
+
     def _shutdown(self, wait: bool = False):
         return self._executor.shutdown(wait=wait)
 
@@ -2153,6 +2162,7 @@ class PrecompileThreadPool:
         if cls._instance is not None:
             with cls._lock:
                 if cls._instance is not None:
+                    concurrent.futures.wait(cls._instance._autotuning_futures)
                     cls._instance._shutdown(wait=False)
                     cls._instance = None
 

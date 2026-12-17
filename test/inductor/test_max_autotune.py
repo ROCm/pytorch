@@ -10,6 +10,7 @@ import os
 import random
 import re
 import tempfile
+import threading
 import time
 import unittest
 from collections.abc import Callable
@@ -40,6 +41,7 @@ from torch._inductor.autotune_process import (
     AutotuneProcessPool,
     ExternKernelBenchmarkRequest,
     get_visible_devices_env_var,
+    PrecompileThreadPool,
     run_autotune_in_subprocess,
     TritonBenchmarkRequest,
     TuningProcess,
@@ -9427,6 +9429,18 @@ class TestMaxAutotuneAsyncPipelined(TestMaxAutotune, TestEpilogueFusionStaticAna
         self.assertEqual(
             cache_size, 4, "Cache should have 2 entries (one per unique input shape)"
         )
+
+    def test_precompile_pool_shutdown_waits_for_autotuning(self):
+        # An autotuning future nobody awaits (the lowering fell back to extern) must
+        # finish before shutdown returns, or it inserts into
+        # AsyncAutotuner.choice_hash_to_future during a later compilation.
+        shutdown_returned = threading.Event()
+        future = PrecompileThreadPool.get_instance().submit_autotuning(
+            shutdown_returned.wait, timeout=0.5
+        )
+        PrecompileThreadPool.shutdown_instance()
+        shutdown_returned.set()
+        self.assertFalse(future.result())
 
     @patch(
         "torch._inductor.autotune_process.AUTOTUNE_POOL_INACTIVITY_TIMEOUT",

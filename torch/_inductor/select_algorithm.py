@@ -4945,7 +4945,7 @@ class AlgorithmSelectorCache(PersistentCache):
 
                 if triton_kernels:
                     precompile_instance = PrecompileThreadPool.get_instance()
-                    precompile_future = precompile_instance.submit(
+                    precompile_future = precompile_instance.submit_autotuning(
                         self.do_autotuning,
                         name,
                         input_nodes,
