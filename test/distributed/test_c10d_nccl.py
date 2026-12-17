@@ -3455,6 +3455,7 @@ class DistributedDataParallelTest(
                 DistributedDataParallel(
                     m, device_ids=[dev0], process_group=process_group
                 )
+            c10d.distributed_c10d._abort_process_group(process_group)
 
     def _gpu_model_with_ddp_comm_hook(
         self,
