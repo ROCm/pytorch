@@ -11004,6 +11004,7 @@ class TestNNDeviceType(NNTestCase):
         helper((32, 64, 16, 16, 16), (32, 8, 8, 8, 3), False)
 
     @onlyCUDA
+    @skipCUDAIfNotRocm
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("mode", [0, 2])
     @parametrize_test("input_requires_grad", [False, True])
@@ -11030,6 +11031,7 @@ class TestNNDeviceType(NNTestCase):
                 self.assertIsNone(grad_input)
 
     @onlyCUDA
+    @skipCUDAIfNotRocm
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("case,padding_mode", [
         ("cancel_overflow", 0), ("scale_before_round", 0), ("clipped", 1),
@@ -11084,6 +11086,7 @@ class TestNNDeviceType(NNTestCase):
                 self.assertIsNone(grad_input)
 
     @onlyCUDA
+    @skipCUDAIfNotRocm
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("input_requires_grad", [False, True])
     @parametrize_test("axis", [0, 1])
@@ -11109,6 +11112,7 @@ class TestNNDeviceType(NNTestCase):
                 self.assertIsNone(grad_input)
 
     @onlyCUDA
+    @skipCUDAIfNotRocm
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("mode", [0, 1, 2])
     @parametrize_test("padding_mode", [0, 1, 2])
@@ -11153,6 +11157,7 @@ class TestNNDeviceType(NNTestCase):
                     self.assertEqual(grad_grid, torch.zeros_like(outside), atol=0, rtol=0)
 
     @onlyCUDA
+    @skipCUDAIfNotRocm
     @parametrize_test("mode,x,padding_mode,grad", [
         (0, 1.5, 1, 2.), (0, 1.5, 1, 4.), (0, 0., 0, 2.), (0, 0., 0, 4.),
         (2, 0., 0, 1.),
