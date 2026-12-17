@@ -58,6 +58,12 @@ from ..utils import (
     use_triton_template,
     use_triton_tma_template,
 )
+from .gfx1250_tall_thin import (
+    forced as gfx1250_tall_thin_forced,
+    gfx1250_tall_thin_addmm,
+    gfx1250_tall_thin_mm,
+    use_gfx1250_tall_thin,
+)
 from .mm_common import (
     _is_static_problem,
     _use_small_mm_pointwise,
@@ -217,6 +223,10 @@ def check_supported_striding(mat_a, mat_b) -> None:
 
 
 aten_bias_addmm = ExternKernelChoice(bias_addmm, None)
+
+# gfx1250 Gluon kernels for M >> N, K, Python launcher that picks NN / TN from the weight's strides per call
+gfx1250_tall_thin_mm_choice = ExternKernelChoice(gfx1250_tall_thin_mm, None)
+gfx1250_tall_thin_addmm_choice = ExternKernelChoice(gfx1250_tall_thin_addmm, None)
 
 
 def _check_addmm_input_metadata(inp, mat1, mat2) -> None:
@@ -573,6 +583,16 @@ def tuned_mm(mat1, mat2, out_dtype=None, *, layout=None):
                 lazy_register_extern_choice(k).bind(kernel_inputs.nodes(), layout)
             )
 
+    if (
+        out_dtype is None
+        and static_shape
+        and is_nonzero
+        and not V.graph.cpp_wrapper
+        and use_gfx1250_tall_thin(mat1, mat2, layout)
+    ):
+        tt_choice = gfx1250_tall_thin_mm_choice.bind(kernel_inputs.nodes(), layout)
+        choices = [tt_choice] if gfx1250_tall_thin_forced() else choices + [tt_choice]
+
     best_config_future = None
     if out_dtype is None and torch._inductor.config.remote_gemm_autotune_cache:
         # Purposely not awaiting the future here - this kicks off the best config lookup at lowering time
@@ -708,6 +728,23 @@ def tuned_addmm(inp, mat1, mat2, *, alpha=1, beta=1, layout=None):
         mat2.get_dtype(),
         layout,
     )
+    tall_thin = (
+        static_shape
+        and is_nonzero
+        and alpha == 1
+        and beta == 1
+        and not V.graph.cpp_wrapper
+        and use_gfx1250_tall_thin(mat1, mat2, layout, inp)
+    )
+    if tall_thin and gfx1250_tall_thin_forced():
+        choices.append(
+            gfx1250_tall_thin_addmm_choice.bind(kernel_inputs_aten.nodes(), layout)
+        )
+        node, _ = autotune_select_algorithm(
+            name, choices, kernel_inputs.nodes(), layout
+        )
+        return node
+
     if (not is_nonzero) or (
         not (inductor_config.max_autotune or inductor_config.max_autotune_gemm)
     ):
@@ -738,6 +775,11 @@ def tuned_addmm(inp, mat1, mat2, *, alpha=1, beta=1, layout=None):
         # On ROCm, ATen choices use original bias input; non-ROCm keeps unified inputs.
         choices.extend(
             V.choices.get_template_configs(kernel_inputs_aten, aten_templates, name)
+        )
+
+    if tall_thin:
+        choices.append(
+            gfx1250_tall_thin_addmm_choice.bind(kernel_inputs_aten.nodes(), layout)
         )
 
     if is_nonzero and use_triton_template(layout, check_max_autotune=False):

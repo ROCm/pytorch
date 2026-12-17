@@ -2732,6 +2732,13 @@ class rocm:
     # If empty, the `native` arch is used
     arch: list[str] = []
 
+    # gfx1250 Gluon kernels for tall thin bf16 GEMMs (M >= 65536, small N and K) as an extra mm / addmm choice,
+    # opt-in: "0" off (default), "1" autotuned with the others under max-autotune, "force" always where a config
+    # exists
+    gfx1250_tall_thin: Literal["0", "1", "force"] = os.environ.get(
+        "TORCHINDUCTOR_GFX1250_TALL_THIN", "0"
+    )  # type: ignore[assignment]
+
     # Enable the CK backend for CDNA2 and CDNA3 only (for now)
     # Processor name reference: https://llvm.org/docs/AMDGPUUsage.html#processors
     ck_supported_arch: list[Literal["gfx90a", "gfx942", "gfx950"]] = [
