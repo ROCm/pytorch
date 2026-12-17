@@ -12291,8 +12291,7 @@ class TestNNDeviceType(NNTestCase):
         # Match both gfx1250 offload targets accepted by is_gfx1250(device).
         return torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0] in MI450_ARCH
 
-    @staticmethod
-    def _rocm_expects_channel_lane(enabled, inp, grid, mode, mask):
+    def _rocm_expects_channel_lane(self, enabled, inp, grid, mode, mask):
         # Mirrors rocm_grid_sampler_2d_backward_dispatch (GridSampler.cu) for
         # launches within HIP limits: whether a call with the kernel enabled
         # (by default or override) runs the channel-parallel kernel.
@@ -12440,8 +12439,7 @@ class TestNNDeviceType(NNTestCase):
             bw(grad_output[..., :4], inp, grid[:, :, :4], 1, 0, False, [True, True])
         self.assertIn("aten::copy_", {e.name for e in p.events()})
 
-    @staticmethod
-    def _rocm_reference_value_cases(dtype):
+    def _rocm_reference_value_cases(self, dtype):
         # (description, grad_output, input, grid) on CPU. Covers both channel
         # thresholds, the one- and two-channel fallbacks, mixed layouts, a
         # partial block (C=3 on 4 lanes) and more channels than lanes (C=257).
@@ -12501,8 +12499,7 @@ class TestNNDeviceType(NNTestCase):
                         self.assertIsNone(actual[0])
                     self.assertEqual(actual[1].cpu(), expected[1], **tol)
 
-    @staticmethod
-    def _rocm_low_precision_grad_input_cases(dtype):
+    def _rocm_low_precision_grad_input_cases(self, dtype):
         # (description, grad_output, input, grid, mode) on CPU, in dtype.
         # Grid coordinates k/16 with align_corners=True on a 9x9 input give
         # source indices k/4 + 4, so the device computes the same quarter-pixel
