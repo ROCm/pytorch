@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import atexit
-import concurrent.futures
 import contextlib
 import contextvars
 import ctypes
@@ -20,7 +19,12 @@ import threading
 import time
 import warnings
 from collections.abc import Callable, Iterable, Sequence
-from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import (
+    Future,
+    ProcessPoolExecutor,
+    ThreadPoolExecutor,
+    wait as futures_wait,
+)
 from ctypes import byref, c_size_t, c_void_p, CDLL
 from typing import Any, cast, IO, ParamSpec, TYPE_CHECKING, TypeVar
 from typing_extensions import override
@@ -2162,7 +2166,7 @@ class PrecompileThreadPool:
         if cls._instance is not None:
             with cls._lock:
                 if cls._instance is not None:
-                    concurrent.futures.wait(cls._instance._autotuning_futures)
+                    futures_wait(cls._instance._autotuning_futures)
                     cls._instance._shutdown(wait=False)
                     cls._instance = None
 
