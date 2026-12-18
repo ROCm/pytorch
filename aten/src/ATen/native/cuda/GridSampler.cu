@@ -821,13 +821,7 @@ namespace {
   }
 
   template <typename scalar_t, typename index_t>
-#ifdef USE_ROCM
   C10_LAUNCH_BOUNDS_1(256)
-#else
-  // Half/BFloat16 accumulate grad_grid in float; 5 blocks/SM (48 registers) keeps their occupancy.
-  // A minimum of 0 means no minimum, so float/double compile as with C10_LAUNCH_BOUNDS_1(256).
-  C10_LAUNCH_BOUNDS_2(256, sizeof(scalar_t) == 2 ? 5 : 0)
-#endif
   __global__ void grid_sampler_2d_backward_kernel(
       const index_t nthreads,
       TensorInfo<const scalar_t, index_t> grad_output,
@@ -841,10 +835,12 @@ namespace {
       const index_t grad_input_memory_span,
       const bool input_requires_grad) {
 
-    using acc_t = at::opmath_type<scalar_t>;
 #ifdef USE_ROCM
+    using acc_t = at::opmath_type<scalar_t>;
     constexpr bool kRocmLowPrecision = !std::is_same_v<acc_t, scalar_t>;
 #else
+    // This release keeps CUDA's scalar_t grid-gradient accumulation.
+    using acc_t = scalar_t;
     constexpr bool kRocmLowPrecision = false;
 #endif
     // Exclude FP32 and FP64 to preserve their instruction sequences and FMA contraction.
