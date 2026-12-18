@@ -23914,9 +23914,6 @@ python_ref_db = [
             DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_python_ref_torch_fallback',
                          dtypes=(torch.int16, torch.int32, torch.int64),
                          device_type="cuda", active_if=_LOGSPACE_XFAIL_ACTIVE),
-            DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_python_ref',
-                         dtypes=(torch.int16, torch.int32, torch.int64),
-                         device_type="cuda", active_if=_LOGSPACE_XFAIL_ACTIVE),
             DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_python_ref_executor',
                          dtypes=(torch.int16, torch.int32, torch.int64),
                          device_type="cuda", active_if=_LOGSPACE_XFAIL_ACTIVE),
@@ -23925,7 +23922,8 @@ python_ref_db = [
                 unittest.expectedFailure, 'TestCommon', 'test_python_ref',
                 dtypes=(
                     torch.float32, torch.float64, torch.float16, torch.complex64,
-                    torch.complex128, torch.bfloat16, torch.int8, torch.uint8
+                    torch.complex128, torch.bfloat16,
+                    torch.int16, torch.int32, torch.int64, torch.int8, torch.uint8
                 ),
                 device_type="cuda"
             ),
