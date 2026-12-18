@@ -1,10 +1,11 @@
+import bisect
 import functools
 import inspect
 import time
 import logging
 from functools import cached_property, wraps
 from itertools import chain
-from statistics import median
+from statistics import fmean, median
 from typing import Any, Callable, Optional, Union
 from typing_extensions import Concatenate, ParamSpec, Self, TypeVar
 
@@ -28,6 +29,141 @@ use_torch_profiler_benchmarker = (
 
 
 MILLISECONDS_PER_SECOND = 1000
+
+# Backport of pytorch/pytorch#209863 for torch 2.9.1: shared Infinity Cache flush
+# and TorchProfilerBenchmarker busy-time timing. The upstream PR targets a newer
+# torch; helpers below tolerate missing kineto activity_type() on 2.9.1.
+_CALLABLE_PROFILE_EVENT_NAME = "_CALLABLE"
+
+# Copies and memsets count like kernels, the same as in InductorBenchmarker's timings.
+_DEVICE_OP_ACTIVITY_TYPES = ("kernel", "gpu_memcpy", "gpu_memset")
+
+
+def _activity_type(ev: Any) -> Optional[str]:
+    """Return kineto activity_type when present (newer torch); else None on 2.9.1."""
+    getter = getattr(ev, "activity_type", None)
+    if getter is None:
+        return None
+    try:
+        return getter()
+    except Exception:
+        return None
+
+
+def _is_device_op_event(ev: Any, profiler_device_type: Any) -> bool:
+    """True if `ev` is a device kernel/memcpy/memset (not a user annotation)."""
+    if ev.device_type() != profiler_device_type:
+        return False
+    if ev.name() in (_CALLABLE_PROFILE_EVENT_NAME, "Context Sync"):
+        return False
+    if getattr(ev, "is_user_annotation", None) and ev.is_user_annotation():
+        return False
+    activity = _activity_type(ev)
+    if activity is not None:
+        return activity in _DEVICE_OP_ACTIVITY_TYPES
+    # torch 2.9.1 ROCm/CUDA: remaining device events are kernels / copies / memsets.
+    return True
+
+
+def _is_cpu_op_like(ev: Any) -> bool:
+    """Classify a CPU kineto event as an op (vs runtime API) without activity_type."""
+    activity = _activity_type(ev)
+    if activity is not None:
+        return activity in ("cpu_op", "user_annotation")
+    if getattr(ev, "is_user_annotation", None) and ev.is_user_annotation():
+        return True
+    name = ev.name()
+    # hip*/cuda*/cu* are runtime launches and syncs on 2.9.1 traces.
+    if name.startswith(("hip", "cuda", "cu", "nccl")):
+        return False
+    return True
+
+
+def _device_ops_in_spans(
+    spans: list[tuple[Any, int, int]], ops: list[tuple[Any, int, int]]
+) -> list[tuple[int, int]]:
+    """For each (stream, start, end) device span in `spans`, the number of device
+    operations in `ops`, given the same way, that run inside it on its stream, and
+    the time at least one of them runs. All times are in nanoseconds."""
+    ops_by_stream: dict[Any, list[tuple[int, int]]] = {}
+    for stream, start, end in sorted(ops, key=lambda op: op[1]):
+        ops_by_stream.setdefault(stream, []).append((start, end))
+    result: list[tuple[int, int]] = []
+    for stream, span_start, span_end in spans:
+        stream_ops = ops_by_stream.get(stream, [])
+        first = bisect.bisect_left(stream_ops, span_start, key=lambda op: op[0])
+        last = bisect.bisect_right(stream_ops, span_end, key=lambda op: op[0])
+        count = busy = 0
+        busy_until = span_start
+        for start, end in stream_ops[first:last]:
+            if end <= span_end:
+                count += 1
+                busy += max(0, end - max(start, busy_until))
+                busy_until = max(busy_until, end)
+        result.append((count, busy))
+    return result
+
+
+def _get_callable_device_kernel_times_us(
+    kineto_events: Any, runs: int, profiler_device_type: Any
+) -> list[float]:
+    """Device time, in microseconds, of the device operations launched inside each
+    of the `runs` _CALLABLE ranges, in time order.
+
+    Fallback used when no device _CALLABLE span has device time (for example when
+    every device operation comes from another thread). Adapted from
+    pytorch/pytorch#209863 for torch 2.9.1 (no activity_type()).
+    """
+    from torch.autograd import DeviceType
+
+    windows = sorted(
+        (ev.start_ns(), ev.end_ns())
+        for ev in kineto_events
+        if ev.name() == _CALLABLE_PROFILE_EVENT_NAME
+        and ev.device_type() == DeviceType.CPU
+    )
+    if len(windows) != runs:
+        raise RuntimeError(
+            f"Expected {runs} {_CALLABLE_PROFILE_EVENT_NAME} profiling events. "
+            f"Found {len(windows)} events."
+        )
+
+    # Ops and the runtime calls they make number their correlation IDs separately,
+    # so each kind maps to the index of the _CALLABLE range whose time window
+    # holds the event, on any thread.
+    window_starts = [start for start, _ in windows]
+    op_runs: dict[int, int] = {}
+    runtime_runs: dict[int, int] = {}
+    for ev in kineto_events:
+        if ev.device_type() != DeviceType.CPU:
+            continue
+        run_index = bisect.bisect_right(window_starts, ev.start_ns()) - 1
+        if run_index < 0 or ev.end_ns() > windows[run_index][1]:
+            continue
+        if _is_cpu_op_like(ev):
+            op_runs.setdefault(ev.correlation_id(), run_index)
+        else:
+            runtime_runs.setdefault(ev.correlation_id(), run_index)
+
+    device_times_us = [0.0] * runs
+    for ev in kineto_events:
+        if (
+            ev.device_type() != profiler_device_type
+            or (
+                getattr(ev, "is_user_annotation", None) and ev.is_user_annotation()
+            )
+            or ev.name() == "Context Sync"
+        ):
+            continue
+        linked = ev.linked_correlation_id()
+        if linked:
+            run_index = op_runs.get(linked)
+        else:
+            run_index = runtime_runs.get(ev.correlation_id())
+        if run_index is not None:
+            device_times_us[run_index] += (ev.end_ns() - ev.start_ns()) / 1000.0
+
+    return device_times_us
 
 P = ParamSpec("P")
 T = TypeVar("T")
@@ -342,6 +478,56 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
             return cache_size
         return cache_size + _rocm_mall_size(torch.cuda.current_device())
 
+    def get_cache_flush(
+        self: Self,
+        memory_warmup_iters: int,
+    ) -> tuple[Callable[[], Any], int]:
+        """Get a callable that flushes the device caches before a timed run, and
+        `memory_warmup_iters` adjusted to the cost of that flush. Allocates the flush
+        buffer, which the callable owns, and on ROCm with Triton compiles and runs
+        the read flush once.
+
+        Shared by InductorBenchmarker and TorchProfilerBenchmarker
+        (pytorch/pytorch#209863 backport).
+        """
+        read_flush = _is_rocm_device() and has_triton()
+        # Only the read flush covers the Infinity Cache; zero_() flushes just the L2.
+        buffer_size_bytes = (
+            self.get_flush_size() if read_flush else self.L2_cache_size
+        )
+        # see https://github.com/triton-lang/triton/pull/840 for why `dtype=torch.int`
+        # (CUDA). On ROCm, flush by reading the buffer instead: zero_() leaves it
+        # dirty in the L2 / Infinity Cache and the timed call then pays the
+        # write-back. Read it with a Triton kernel, since ATen's loads skip the
+        # Infinity Cache on MI300 (see _rocm_read_flush). Read it twice: one pass
+        # does not evict operands the callable has just reused from the Infinity
+        # Cache. Without Triton, fall back to zero_().
+        buffer = torch.empty(
+            buffer_size_bytes // 4,
+            dtype=torch.float32 if read_flush else torch.int,
+            device="cuda",
+        )
+        buffer.zero_()
+        flush: Callable[[], Any]
+        if read_flush:
+            passes = 2
+            try:
+                flush = _rocm_read_flush(buffer, passes)
+                # compile and launch once, so a Triton failure falls back here
+                flush()
+            except Exception:
+                log.warning(
+                    "Triton read flush failed; falling back to zero_()", exc_info=True
+                )
+                flush = buffer.zero_
+            else:
+                # each flush is two buffer passes; run about as many passes in the
+                # warmup as the zero_() flush did
+                memory_warmup_iters = -(-memory_warmup_iters // passes)
+        else:
+            flush = buffer.zero_
+        return flush, memory_warmup_iters
+
     def get_event_pairs(
         self: Self, iters: int
     ) -> list[tuple[torch.cuda.Event, torch.cuda.Event]]:
@@ -412,44 +598,7 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
         _callable()
         torch.cuda.synchronize()
 
-        # On ROCm, flush L2 + Infinity Cache by reading a buffer with Triton;
-        # otherwise keep the L2-sized zero_().
-        # see https://github.com/triton-lang/triton/pull/840 for why `dtype=torch.int`
-        # (CUDA). On ROCm, flush by reading the buffer instead: zero_() leaves it
-        # dirty in the L2 / Infinity Cache and the timed call then pays the
-        # write-back. Read it with a Triton kernel, since ATen's loads skip the
-        # Infinity Cache on MI300 (see _rocm_read_flush). Read it twice: one pass
-        # does not evict operands the callable has just reused from the Infinity
-        # Cache. Without Triton, fall back to zero_().
-        read_flush = _is_rocm_device() and has_triton()
-        buffer_size_bytes = (
-            self.get_flush_size() if read_flush else self.L2_cache_size
-        )
-        buffer = torch.empty(
-            buffer_size_bytes // 4,
-            dtype=torch.float32 if read_flush else torch.int,
-            device="cuda",
-        )
-        buffer.zero_()
-        flush: Callable[[], Any]
-        if read_flush:
-            passes = 2
-            try:
-                flush = _rocm_read_flush(buffer, passes)
-                # compile and launch once, so a Triton failure falls back here
-                flush()
-            except Exception:
-                log.warning(
-                    "Triton read flush failed; falling back to zero_()", exc_info=True
-                )
-                flush = buffer.zero_
-                read_flush = False
-            else:
-                # each flush is two buffer passes; run about as many passes in the
-                # warmup as the zero_() flush did
-                memory_warmup_iters = -(-memory_warmup_iters // passes)
-        else:
-            flush = buffer.zero_
+        flush, memory_warmup_iters = self.get_cache_flush(memory_warmup_iters)
 
         # estimate the runtime of `_callable`
         event_pairs = self.get_event_pairs(estimation_iters)
@@ -488,9 +637,9 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
             end_event.record()
         torch.cuda.synchronize()
 
-        # explicitly delete the buffer, sometimes helps memory
+        # explicitly delete the flush and its buffer, sometimes helps memory
         # footprint metrics in OSS Inductor performance benchmarks
-        del flush, buffer
+        del flush
 
         # Return based on the requested mode
         if return_mode == "all":
@@ -512,7 +661,13 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
 
 
 class TorchProfilerBenchmarker(InductorBenchmarker):  # noqa: docstring_linter
-    """Benchmarker that uses torch.profiler for GPU kernel benchmarking."""
+    """Benchmarker that uses torch.profiler for GPU kernel benchmarking.
+
+    Backport of pytorch/pytorch#209863 for torch 2.9.1: times by per-stream busy
+    time of device ops inside the device `_CALLABLE` span, shares
+    `InductorBenchmarker.get_cache_flush`, and syncs after each run (and after
+    the flush when a call launches several ops on one stream).
+    """
 
     @time_and_count
     def benchmark_gpu(  # type: ignore[override]
@@ -522,38 +677,61 @@ class TorchProfilerBenchmarker(InductorBenchmarker):  # noqa: docstring_linter
         rep: int = 100,
         estimation_iters: int = 5,
         memory_warmup_iters: int = 10,
+        benchmark_iters: int = 100,
         max_benchmark_duration: int = 25,
-        return_mode: str = "mean",
+        return_mode: str = "median",
         grad_to_none: list[torch.Tensor] | None = None,
         **kwargs: Any,
-    ) -> float:
+    ) -> Union[float, list[float]]:
         """Benchmark a GPU callable using torch.profiler.
 
         Arguments:
         - _callable: The callable to benchmark.
 
         Keyword Arguments:
-        - warmup: Ignored (kept for API compat). Warmup is handled by the
-        estimation phase which runs estimation_iters with cache flushing.
-        - rep: Optionally, the maximum number of iterations to run during benchmarking.
-        - estimation_iters: Optionally, the number of iterations used to estimate
-        the runtime of `_callable` for dynamic rep adjustment. These iterations
-        also serve as warmup for the callable.
-        - memory_warmup_iters: Optionally, the number of buffer.zero_() iterations
-        to run after estimation to bring the cache into a steady state before
-        the profiled benchmark phase.
-        - max_benchmark_duration: Optionally, the maximum duration of the profiled
-        benchmark phase, in milliseconds. The rep count is reduced if the
-        estimated total would exceed this budget.
-        - return_mode: Return mode for benchmark results. Options are "min", "mean" (default),
-        or "max".
+        - warmup / rep: Ignored for API compat with torch 2.9.1 callers that pass
+        them (e.g. `benchmark_gpu(fn, rep=40)`). Use `benchmark_iters` instead.
+        - estimation_iters: Optionally, the number of profiled iterations used to
+        estimate the runtime of `_callable` for dynamic adjustment of
+        `benchmark_iters`, and to find whether a call of it runs several device
+        operations on one stream. These iterations also serve as warmup for the
+        callable.
+        - memory_warmup_iters: Optionally, the number of cache flushes to run after
+        estimation to bring the cache into a steady state before the profiled
+        benchmark phase. On ROCm with Triton each flush reads the buffer twice,
+        so half as many (rounded up) flushes run.
+        - benchmark_iters: Optionally, the maximum number of iterations of
+        `_callable` in the profiled benchmark phase.
+        - max_benchmark_duration: Optionally, the budget, in milliseconds, for the
+        device time of `_callable` summed over the profiled benchmark phase;
+        `benchmark_iters` is reduced to fit it.
+        - return_mode: Return mode for benchmark results. Options are "median"
+        (default), "mean", "min", "max", or "all" (returns the per-iteration
+        device times).
         - grad_to_none: Optionally, a list of tensors whose gradients should be cleared
         before each benchmark iteration.
-        - **kwargs: Additional kwargs that may be passed to the fallback.
+        - **kwargs: Ignored.
 
         Returns:
-        - The runtime of `_callable` in milliseconds, computed according to return_mode.
+        - The device time of `_callable`, in milliseconds: on each stream, the busy
+        time of the device operations that run inside the device-side span of its
+        profiled range (a span without device operations counts its full duration),
+        summed over streams and reduced according to return_mode.
         """
+        del warmup, rep, kwargs  # API compat; matching InductorBenchmarker / #209863
+        reducers: dict[str, Callable[[list[float]], Union[float, list[float]]]] = {
+            "median": median,
+            "mean": fmean,
+            "min": min,
+            "max": max,
+            "all": list,
+        }
+        if return_mode not in reducers:
+            raise ValueError(
+                f"Unsupported return_mode: {return_mode}. "
+                "Use 'median', 'mean', 'min', 'max', or 'all'."
+            )
+
         # we don't want any outside errors propagating into benchmarking
         torch.cuda.synchronize()
 
@@ -561,99 +739,107 @@ class TorchProfilerBenchmarker(InductorBenchmarker):  # noqa: docstring_linter
         _callable()
         torch.cuda.synchronize()
 
-        # Keep Triton's 256 MB cache flush on ROCm. On other backends, reuse
-        # the shared L2-sized flush from InductorBenchmarker.
-        # see https://github.com/triton-lang/triton/pull/840 for why `dtype=torch.int`
-        if torch.version.hip:
-            buffer_size_bytes = 256 * 1024 * 1024
-        else:
-            buffer_size_bytes = self.L2_cache_size
-        buffer = torch.empty(buffer_size_bytes // 4, dtype=torch.int, device="cuda")
-        buffer.zero_()
+        flush, warmup_iters = self.get_cache_flush(memory_warmup_iters)
 
-        # Estimation phase with separate event pairs — also serves as warmup.
-        # Using per-iteration event pairs lets us take the min, matching
-        # InductorBenchmarker's approach for a more robust estimate.
-        event_pairs = self.get_event_pairs(estimation_iters)
-        for start_event, end_event in event_pairs:
-            if grad_to_none is not None:
-                for x in grad_to_none:
-                    x.grad = None
-            buffer.zero_()
-            start_event.record()
-            _callable()
-            end_event.record()
-        torch.cuda.synchronize()
-        estimated_ms = self.get_event_pairs_min_timing(event_pairs)
-        if estimated_ms > 0:
-            rep = max(min(rep, int(max_benchmark_duration / estimated_ms)), 1)
-
-        # Light memory warmup: flush the cache into a steady state before
-        # the profiled run.  No callable — estimation already warmed it.
-        for _ in range(memory_warmup_iters):
-            buffer.zero_()
-
-        # benchmark with profiler
         # Use both CPU and CUDA activities, otherwise record_function
         # will not record the region.
-        with torch.profiler.profile(
-            activities=[
-                torch.profiler.ProfilerActivity.CPU,
-                torch.profiler.ProfilerActivity.CUDA,
-            ],
-            record_shapes=False,
-        ) as prof:
-            for _ in range(rep):
-                if grad_to_none is not None:
-                    for x in grad_to_none:
-                        x.grad = None
-                buffer.zero_()
-
-                with torch.profiler.record_function("_CALLABLE"):
-                    _callable()
-
-        torch.cuda.synchronize()
-
-        # Extract _CALLABLE GPU time directly from raw kineto events.
-        # This avoids prof.key_averages() which triggers expensive lazy
-        # processing: _parse_kineto_results (wrapping every raw event in
-        # a Python FunctionEvent), _build_tree, and grouping/aggregation.
         from torch.autograd import DeviceType as _DeviceType
 
-        callable_gpu_time_us = 0.0
-        for kineto_event in prof.profiler.kineto_results.events():
-            if (
-                kineto_event.name() == "_CALLABLE"
-                and kineto_event.device_type() == _DeviceType.CUDA
-            ):
-                callable_gpu_time_us += (
-                    kineto_event.end_ns() - kineto_event.start_ns()
-                ) / 1000.0
+        profiler_device_type = _DeviceType.CUDA
 
-        if callable_gpu_time_us <= 0:
-            raise AssertionError(
-                "TorchProfilerBenchmarker: '_CALLABLE' CUDA event not found in "
-                "raw kineto results. This indicates record_function('_CALLABLE') did "
-                "not produce a GPU_USER_ANNOTATION profiler event."
+        def profile_runs(
+            flush_fn: Callable[[], Any], runs: int, isolate: bool
+        ) -> tuple[list[float], int]:
+            """Device time of each of `runs` profiled runs of `_callable`, in
+            microseconds, and the most device operations in one device _CALLABLE
+            range."""
+            with torch.profiler.profile(
+                activities=[
+                    torch.profiler.ProfilerActivity.CPU,
+                    torch.profiler.ProfilerActivity.CUDA,
+                ],
+                record_shapes=False,
+            ) as prof:
+                for _ in range(runs):
+                    if grad_to_none is not None:
+                        for x in grad_to_none:
+                            x.grad = None
+                    flush_fn()
+                    if isolate:
+                        # Start on an idle device: otherwise the callable's kernels
+                        # queue up behind the flush, and while per-dispatch
+                        # timestamps are collected, a kernel with another queued
+                        # behind it runs longer (about 1-3 us on gfx942).
+                        torch.cuda.synchronize()
+
+                    with torch.profiler.record_function(_CALLABLE_PROFILE_EVENT_NAME):
+                        _callable()
+                    # For the same reason, nothing may be queued behind the
+                    # callable's last kernel, which matters most for tiny kernels.
+                    torch.cuda.synchronize()
+
+            # Extract _CALLABLE GPU time directly from raw kineto events.
+            # This avoids prof.key_averages() which triggers expensive lazy
+            # processing: _parse_kineto_results (wrapping every raw event in
+            # a Python FunctionEvent), _build_tree, and grouping/aggregation.
+            # A callable on several streams has a span per stream, all keyed by the
+            # correlation ID of its CPU _CALLABLE range, and their times add up.
+            events = prof.profiler.kineto_results.events()
+            keys: list[int] = []
+            spans: list[tuple[Any, int, int]] = []
+            ops: list[tuple[Any, int, int]] = []
+            for ev in events:
+                if ev.device_type() != profiler_device_type:
+                    continue
+                stream = (ev.device_index(), ev.device_resource_id())
+                if ev.name() == _CALLABLE_PROFILE_EVENT_NAME:
+                    keys.append(ev.linked_correlation_id() or ev.correlation_id())
+                    spans.append((stream, ev.start_ns(), ev.end_ns()))
+                elif _is_device_op_event(ev, profiler_device_type):
+                    ops.append((stream, ev.start_ns(), ev.end_ns()))
+            ops_in_spans = _device_ops_in_spans(spans, ops)
+            times_us: dict[int, float] = {}
+            for key, (_, start, end), (count, busy) in zip(keys, spans, ops_in_spans):
+                duration_ns = busy if count else end - start
+                times_us[key] = times_us.get(key, 0.0) + duration_ns / 1000.0
+
+            if not any(t > 0 for t in times_us.values()):
+                kernel_times_us = _get_callable_device_kernel_times_us(
+                    events, runs, profiler_device_type
+                )
+                return kernel_times_us, 0
+            most_ops = max((count for count, _ in ops_in_spans), default=0)
+            return list(times_us.values()), most_ops
+
+        # Estimation phase, profiled like the benchmark phase; it also serves as
+        # warmup. The fastest run sizes the benchmark phase.
+        estimated_us, most_ops = profile_runs(flush, estimation_iters, isolate=False)
+        estimated_ms = min((t for t in estimated_us if t > 0), default=0.0) / 1000.0
+        if estimated_ms > 0:
+            benchmark_iters = max(
+                min(benchmark_iters, int(max_benchmark_duration / estimated_ms)), 1
             )
+
+        # Light memory warmup: flush the cache into a steady state before
+        # the profiled run. No callable; estimation already warmed it.
+        for _ in range(warmup_iters):
+            flush()
+
+        times_us, _ = profile_runs(flush, benchmark_iters, isolate=most_ops > 1)
 
         # TODO: Revisit incorporating launch overhead effects.
-        total_time_us = callable_gpu_time_us
-        avg_time_ms = (total_time_us / rep) / 1000.0
-
-        # explicitly delete the buffer, sometimes helps memory
-        # footprint metrics in OSS Inductor performance benchmarks
-        del buffer
-
-        # Return based on the requested mode
-        # Note: For profiler-based benchmarking, we return the mean time per iteration
-        # min/max modes are kept for API compatibility but return the mean
-        if return_mode in ("min", "mean", "max"):
-            return avg_time_ms
-        else:
-            raise ValueError(
-                f"Unsupported return_mode: {return_mode}. Use 'min', 'mean', or 'max'."
+        times_ms = [t / 1000.0 for t in times_us if t > 0]
+        if not times_ms:
+            raise AssertionError(
+                "TorchProfilerBenchmarker: '_CALLABLE' CUDA event not found in "
+                "raw kineto results, and no correlated device events were found."
             )
+
+        # explicitly delete the flush and its buffer, sometimes helps memory
+        # footprint metrics in OSS Inductor performance benchmarks
+        del flush
+
+        return reducers[return_mode](times_ms)
 
 
 benchmarker = (
