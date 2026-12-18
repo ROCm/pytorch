@@ -11687,18 +11687,20 @@ class TestNNDeviceType(NNTestCase):
         inp = inp.contiguous(memory_format=fmt)
         grad_output = torch.ones(1, channels, 1, 1, device=device, dtype=dtype)
         grid = torch.zeros(1, 1, 1, 2, device=device, dtype=dtype)
-        for grad_input, grad_grid in self._grid_sample_2d_backward_results(
-                grad_output, inp, grid, mode, 0, False, [input_requires_grad, True]):
-            # The bicubic taps sum to 1.55859375 per channel; 2048 * 1.55859375 = 3192 rounds to 3200 in BF16.
-            expected_x = channels if mode == 0 else (3200 if dtype == torch.bfloat16 else 3192)
-            expected = torch.tensor([expected_x, 0.], device=device, dtype=dtype).reshape_as(grid)
-            self.assertEqual(grad_grid, expected, atol=0, rtol=0)
-            if input_requires_grad:
-                weight = 0.25 if mode == 0 else 0.3525390625
-                self.assertEqual(grad_input, torch.full_like(inp, weight), atol=0, rtol=0)
-                self.assertTrue(grad_input.is_contiguous())
-            else:
-                self.assertIsNone(grad_input)
+        for policy in self._grid_sample_2d_backward_policies(inp):
+            with self.subTest(policy=policy):
+                grad_input, grad_grid = self._grid_sample_2d_backward(
+                    policy, grad_output, inp, grid, mode, 0, False, [input_requires_grad, True])
+                # The bicubic taps sum to 1.55859375 per channel; 2048 * 1.55859375 = 3192 rounds to 3200 in BF16.
+                expected_x = channels if mode == 0 else (3200 if dtype == torch.bfloat16 else 3192)
+                expected = torch.tensor([expected_x, 0.], device=device, dtype=dtype).reshape_as(grid)
+                self.assertEqual(grad_grid, expected, atol=0, rtol=0)
+                if input_requires_grad:
+                    weight = 0.25 if mode == 0 else 0.3525390625
+                    self.assertEqual(grad_input, torch.full_like(inp, weight), atol=0, rtol=0)
+                    self.assertTrue(grad_input.is_contiguous())
+                else:
+                    self.assertIsNone(grad_input)
 
     @onlyCUDA
     @skipCUDAIfNotRocm
@@ -11746,14 +11748,16 @@ class TestNNDeviceType(NNTestCase):
             grid, expected = grid.flip(-1), expected.flip(-1)
             weights = weights.t()
         inp = inp.contiguous(memory_format=torch.channels_last)
-        for grad_input, grad_grid in self._grid_sample_2d_backward_results(
-                grad_output, inp, grid, 0, padding_mode, align_corners, [input_requires_grad, True]):
-            self.assertEqual(grad_grid, expected, atol=0, rtol=0)
-            if input_requires_grad:
-                self.assertEqual(grad_input, grad_output * weights, atol=0, rtol=0)
-                self.assertTrue(grad_input.is_contiguous())
-            else:
-                self.assertIsNone(grad_input)
+        for policy in self._grid_sample_2d_backward_policies(inp):
+            with self.subTest(policy=policy):
+                grad_input, grad_grid = self._grid_sample_2d_backward(
+                    policy, grad_output, inp, grid, 0, padding_mode, align_corners, [input_requires_grad, True])
+                self.assertEqual(grad_grid, expected, atol=0, rtol=0)
+                if input_requires_grad:
+                    self.assertEqual(grad_input, grad_output * weights, atol=0, rtol=0)
+                    self.assertTrue(grad_input.is_contiguous())
+                else:
+                    self.assertIsNone(grad_input)
 
     @onlyCUDA
     @skipCUDAIfNotRocm
@@ -11773,13 +11777,15 @@ class TestNNDeviceType(NNTestCase):
         if axis == 1:
             inp = inp.transpose(2, 3)
         inp = inp.contiguous(memory_format=torch.channels_last)
-        for grad_input, grad_grid in self._grid_sample_2d_backward_results(
-                grad_output, inp, grid, 2, 0, False, [input_requires_grad, True]):
-            self.assertEqual(grad_grid, expected, atol=0, rtol=0)
-            if input_requires_grad:
-                self.assertEqual(grad_input, (grad_output * torch.ones_like(inp)) * 0.3525390625, atol=0, rtol=0)
-            else:
-                self.assertIsNone(grad_input)
+        for policy in self._grid_sample_2d_backward_policies(inp):
+            with self.subTest(policy=policy):
+                grad_input, grad_grid = self._grid_sample_2d_backward(
+                    policy, grad_output, inp, grid, 2, 0, False, [input_requires_grad, True])
+                self.assertEqual(grad_grid, expected, atol=0, rtol=0)
+                if input_requires_grad:
+                    self.assertEqual(grad_input, (grad_output * torch.ones_like(inp)) * 0.3525390625, atol=0, rtol=0)
+                else:
+                    self.assertIsNone(grad_input)
 
     @onlyCUDA
     @skipCUDAIfNotRocm
@@ -11799,32 +11805,39 @@ class TestNNDeviceType(NNTestCase):
         backward = torch.ops.aten.grid_sampler_2d_backward
         reference = backward(grad_output.cpu().double(), inp.cpu().double(), grid.cpu().double(),
                              mode, padding_mode, True, [input_requires_grad, True])
-        for grad_input, grad_grid in self._grid_sample_2d_backward_results(
-                grad_output, inp, grid, mode, padding_mode, True, [input_requires_grad, True]):
-            self.assertTrue(torch.isfinite(grad_grid).all())
-            if mode == 1 or padding_mode != 0:
-                self.assertEqual(grad_grid, torch.zeros_like(grad_grid), atol=0, rtol=0)
-                self.assertEqual(reference[1], torch.zeros_like(reference[1]), atol=0, rtol=0)
-            else:
-                self.assertEqual(grad_grid.cpu().double(), reference[1], rtol=0,
-                                 atol=channels * torch.finfo(dtype).eps * 4)
-            if input_requires_grad:
-                self.assertEqual(grad_input.cpu().double(), reference[0], rtol=0,
-                                 atol=torch.finfo(dtype).eps * 4)
-                self.assertTrue(grad_input.is_contiguous())
-            else:
-                self.assertIsNone(grad_input)
+        for policy in self._grid_sample_2d_backward_policies(inp):
+            with self.subTest(policy=policy):
+                grad_input, grad_grid = self._grid_sample_2d_backward(
+                    policy, grad_output, inp, grid, mode, padding_mode, True, [input_requires_grad, True])
+                self.assertTrue(torch.isfinite(grad_grid).all())
+                if mode == 1 or padding_mode != 0:
+                    self.assertEqual(grad_grid, torch.zeros_like(grad_grid), atol=0, rtol=0)
+                    self.assertEqual(reference[1], torch.zeros_like(reference[1]), atol=0, rtol=0)
+                else:
+                    self.assertEqual(grad_grid.cpu().double(), reference[1], rtol=0,
+                                     atol=channels * torch.finfo(dtype).eps * 4)
+                if input_requires_grad:
+                    self.assertEqual(grad_input.cpu().double(), reference[0], rtol=0,
+                                     atol=torch.finfo(dtype).eps * 4)
+                    self.assertTrue(grad_input.is_contiguous())
+                else:
+                    self.assertIsNone(grad_input)
 
         if mode == 0 and padding_mode == 0:
             # No tap is valid, even when multiplying its fallback load by infinity
-            # would give a non-finite contribution.
+            # would give a non-finite contribution. Separate subtests keep this
+            # case independent of the comparisons above.
             outside = torch.full_like(grid, 4.)
             nonfinite = torch.full_like(grad_output, math.inf)
             inputs = (inp, inp.contiguous(memory_format=torch.channels_last)) if TEST_WITH_ROCM else (inp,)
             for outside_input in inputs:
-                for _, grad_grid in self._grid_sample_2d_backward_results(
-                        nonfinite, outside_input, outside, mode, padding_mode, True, [input_requires_grad, True]):
-                    self.assertEqual(grad_grid, torch.zeros_like(outside), atol=0, rtol=0)
+                channels_last = outside_input.is_contiguous(memory_format=torch.channels_last)
+                for policy in self._grid_sample_2d_backward_policies(outside_input):
+                    with self.subTest(grad_output="inf", channels_last=channels_last, policy=policy):
+                        grad_grid = self._grid_sample_2d_backward(
+                            policy, nonfinite, outside_input, outside, mode, padding_mode, True,
+                            [input_requires_grad, True])[1]
+                        self.assertEqual(grad_grid, torch.zeros_like(outside), atol=0, rtol=0)
 
     @onlyCUDA
     @skipCUDAIfNotRocm
@@ -11845,16 +11858,18 @@ class TestNNDeviceType(NNTestCase):
             inp[:, 0] = 60000.
             grad_output = torch.zeros(1, channels, 1, 1, device=device, dtype=torch.half)
             grad_output[:, 0] = grad
-            for grad_input, grad_grid in self._grid_sample_2d_backward_results(
-                    grad_output, inp, grid, mode, padding_mode, False, [input_requires_grad, True]):
-                self.assertEqual(grad_grid, torch.zeros_like(grid), atol=0, rtol=0)
-                if input_requires_grad:
-                    expected = torch.ops.aten.grid_sampler_2d_backward(
-                        grad_output.cpu().double(), inp.cpu().double(), grid.cpu().double(),
-                        mode, padding_mode, False, [True, True])[0]
-                    self.assertEqual(grad_input.cpu().double(), expected, atol=0, rtol=0)
-                else:
-                    self.assertIsNone(grad_input)
+            for policy in self._grid_sample_2d_backward_policies(inp):
+                with self.subTest(channels=channels, policy=policy):
+                    grad_input, grad_grid = self._grid_sample_2d_backward(
+                        policy, grad_output, inp, grid, mode, padding_mode, False, [input_requires_grad, True])
+                    self.assertEqual(grad_grid, torch.zeros_like(grid), atol=0, rtol=0)
+                    if input_requires_grad:
+                        expected = torch.ops.aten.grid_sampler_2d_backward(
+                            grad_output.cpu().double(), inp.cpu().double(), grid.cpu().double(),
+                            mode, padding_mode, False, [True, True])[0]
+                        self.assertEqual(grad_input.cpu().double(), expected, atol=0, rtol=0)
+                    else:
+                        self.assertIsNone(grad_input)
 
     @onlyCUDA
     @skipCUDAIfNotRocm
@@ -11876,22 +11891,24 @@ class TestNNDeviceType(NNTestCase):
             inp = inp.to(dtype).contiguous(memory_format=fmt)
             grad_output = sign * (0.5 + torch.rand(2, channels, 1, 4, generator=gen) / 2)
             grad_output = grad_output.to(dtype).contiguous(memory_format=fmt)
+            policies = self._grid_sample_2d_backward_policies(inp)
             for sentinel, mode in product((torch.finfo(dtype).max, math.inf), (0, 2)):
                 inp[:, :, 0, 0] = sentinel
                 args = (mode, 0, True)
                 ref_in, ref_grid = bw(grad_output.double(), inp.double(), grid.double(), *args, [True, True])
                 magnitude = bw(grad_output.double().abs(), inp.double(), grid.double(), *args, [True, True])[0].abs().max()
                 self.assertTrue(ref_grid.isfinite().all() and ref_in.isfinite().all())
-                for input_requires_grad in (False, True):
-                    with self.subTest(channels=channels, sentinel=sentinel, mode=mode, input_grad=input_requires_grad):
-                        for grad_in, grad_grid in self._grid_sample_2d_backward_results(
-                                grad_output.to(device), inp.to(device), grid.to(device),
-                                *args, [input_requires_grad, True]):
-                            self.assertEqual(grad_grid.cpu().double(), ref_grid, rtol=eps, atol=0)
-                            if input_requires_grad:
-                                self.assertEqual(grad_in.cpu().double(), ref_in, rtol=0, atol=4 * eps * magnitude.item())
-                            else:
-                                self.assertIsNone(grad_in)
+                for input_requires_grad, policy in product((False, True), policies):
+                    with self.subTest(channels=channels, sentinel=sentinel, mode=mode, input_grad=input_requires_grad,
+                                      policy=policy):
+                        grad_in, grad_grid = self._grid_sample_2d_backward(
+                            policy, grad_output.to(device), inp.to(device), grid.to(device),
+                            *args, [input_requires_grad, True])
+                        self.assertEqual(grad_grid.cpu().double(), ref_grid, rtol=eps, atol=0)
+                        if input_requires_grad:
+                            self.assertEqual(grad_in.cpu().double(), ref_in, rtol=0, atol=4 * eps * magnitude.item())
+                        else:
+                            self.assertIsNone(grad_in)
 
     def _test_gumbel_softmax_st_shapes(self, device, dtype, shape, dim, count_expected):
         logits = torch.randn(shape, dtype=torch.float, device=device)
@@ -12995,15 +13012,21 @@ class TestNNDeviceType(NNTestCase):
         value = {"on": "1", "off": "0"}[policy]
         return mock.patch.dict(os.environ, {"PYTORCH_ROCM_GRID_SAMPLER_CHANNEL_LANE": value})
 
-    def _grid_sample_2d_backward_results(self, grad_output, inp, *args):
+    def _grid_sample_2d_backward_policies(self, inp):
+        # On ROCm, inputs with at least three channels can run the
+        # channel-parallel kernel, so callers check them with it forced on and
+        # forced off. Callers run each policy's backward call and its checks in
+        # a separate subTest, so a failure under one policy can neither stop
+        # nor share a label with the other. Other calls run once, without an
+        # override.
+        return ("on", "off") if TEST_WITH_ROCM and inp.size(1) >= 3 else ("default",)
+
+    def _grid_sample_2d_backward(self, policy, grad_output, inp, *args):
         backward = torch.ops.aten.grid_sampler_2d_backward
-        if TEST_WITH_ROCM and inp.size(1) >= 3:
-            for policy in ("on", "off"):
-                with self._rocm_channel_lane(policy):
-                    result = backward(grad_output, inp, *args)
-                yield result
-        else:
-            yield backward(grad_output, inp, *args)
+        if policy == "default":
+            return backward(grad_output, inp, *args)
+        with self._rocm_channel_lane(policy):
+            return backward(grad_output, inp, *args)
 
     def _rocm_channel_lane_enabled(self, policy, device, dtype=torch.float):
         if policy != "default":
@@ -13161,6 +13184,27 @@ class TestNNDeviceType(NNTestCase):
         with self._rocm_channel_lane("on"), torch.profiler.profile() as p:
             bw(grad_output[..., :4], inp, grid[:, :, :4], 1, 0, False, [True, True])
         self.assertIn("aten::copy_", {e.name for e in p.events()})
+        # 64-bit control on the same allocation: this two-point view's width
+        # stride, channels * (w_out - 1) elements, is past the 32-bit range, so
+        # the channel-parallel kernel indexes in 64 bits. ApplyTest
+        # GridSampler2dBackwardChannelLaneIndexWidth checks that selection on
+        # Meta tensors; this runs the kernel. The view must stay strided, since
+        # a contiguous copy would index in 32 bits. With align_corners=True the
+        # two samples land on opposite corners and carry different gradients,
+        # so a wrong offset for either sample changes the result.
+        far = grad_output[..., ::w_out - 1]
+        self.assertEqual(far.shape, (1, channels, 1, 2))
+        self.assertGreater(far.stride(3), torch.iinfo(torch.int32).max)
+        far[..., 1] = 2
+        corners = torch.tensor([[[[-1., -1.], [1., 1.]]]], device=device, dtype=torch.half)
+        with self._rocm_channel_lane("on"), torch.profiler.profile() as p:
+            grad_input, grad_grid = bw(far, inp, corners, 1, 0, True, [True, True])
+        self.assertIn("aten::copy_", {e.name for e in p.events()})
+        expected = torch.zeros_like(inp)
+        expected[..., 0, 0] = 1
+        expected[..., -1, -1] = 2
+        self.assertEqual(grad_input, expected, atol=0, rtol=0)
+        self.assertEqual(grad_grid, torch.zeros_like(corners), atol=0, rtol=0)
 
     @staticmethod
     def _rocm_reference_value_cases(dtype):
