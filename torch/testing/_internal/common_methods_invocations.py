@@ -24176,13 +24176,6 @@ python_ref_db = [
             DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_python_ref',
                          dtypes=(torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64),
                          device_type="cuda"),
-            # TODO torch.ops.aten.copy is not in _refs
-            DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_python_ref',
-                         dtypes=(torch.float32, torch.float64, torch.float16, torch.complex64, torch.complex128, torch.bfloat16),
-                         device_type="cuda"),
-            DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_python_ref',
-                         dtypes=(torch.float32, torch.float64, torch.float16, torch.complex64, torch.complex128, torch.bfloat16),
-                         device_type="cpu"),
             DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_python_ref_executor',
                          dtypes=(torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64),
                          device_type="cuda"),
@@ -24257,24 +24250,6 @@ python_ref_db = [
             DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_python_ref_executor',
                          dtypes=(torch.int16, torch.int32, torch.int64),
                          device_type="cuda", active_if=_LOGSPACE_XFAIL_ACTIVE),
-            # TODO copy doesn't have prim refs
-            DecorateInfo(
-                unittest.expectedFailure, 'TestCommon', 'test_python_ref',
-                dtypes=(
-                    torch.float32, torch.float64, torch.float16, torch.complex64,
-                    torch.complex128, torch.bfloat16,
-                    torch.int16, torch.int32, torch.int64, torch.int8, torch.uint8
-                ),
-                device_type="cuda"
-            ),
-            DecorateInfo(
-                unittest.expectedFailure, 'TestCommon', 'test_python_ref',
-                dtypes=(
-                    torch.float32, torch.float64, torch.float16,
-                    torch.complex64, torch.complex128, torch.bfloat16,
-                    torch.int16, torch.int32, torch.int64, torch.int8, torch.uint8
-                ),
-                device_type="cpu"),
             # https://github.com/intel/torch-xpu-ops/pull/2483
             DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_python_ref_torch_fallback',
                          dtypes=(torch.int16, torch.int32, torch.int64),

@@ -5932,8 +5932,13 @@ def linspace(
         return torch.full((0,), 0, dtype=dtype, **factory_kwargs)  # type: ignore[arg-type]
     if steps == 1:
         if isinstance(start, TensorLikeType):
-            empty_tensor = torch.empty((steps,), dtype=dtype, **factory_kwargs)  # type: ignore[arg-type]
-            return torch.ops.aten.copy.default(empty_tensor, start)
+            # aten.copy has no ref, so select start over a fresh tensor instead
+            out = torch.zeros((steps,), dtype=dtype, **factory_kwargs)  # type: ignore[arg-type]
+            return torch.where(
+                torch.ones_like(out, dtype=torch.bool),
+                _maybe_convert_to_dtype(start, dtype),
+                out,
+            )
         else:
             return torch.full((steps,), start, dtype=dtype, **factory_kwargs)  # type: ignore[arg-type]
 
