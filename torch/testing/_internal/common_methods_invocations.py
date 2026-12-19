@@ -43,6 +43,7 @@ from torch.testing._internal.common_quantized import (
     _bfloat16_to_float4_e2m1fn_x2,
 )
 from torch.testing._internal.common_utils import (
+    getRocmVersion,
     make_fullrank_matrices_with_distinct_singular_values,
     TEST_WITH_ROCM, IS_FBCODE, IS_LINUX, IS_WINDOWS, IS_MACOS, MACOS_VERSION, TEST_SCIPY,
     torch_to_numpy_dtype_dict, numpy_to_torch_dtype, TEST_WITH_ASAN,
@@ -12643,6 +12644,8 @@ def sample_inputs_abs(op_info, device, dtype, requires_grad, op_kwargs=None, **k
         ))
 
 # Operator database (sorted alphabetically)
+_LOGSPACE_XFAIL_ACTIVE = not (TEST_WITH_ROCM and getRocmVersion() >= (10, 4))
+
 op_db: list[OpInfo] = [
     UnaryUfuncInfo('abs',
                    aliases=('absolute', ),
@@ -15029,9 +15032,9 @@ op_db: list[OpInfo] = [
 
                # Off-by-one issue when casting floats to ints
                DecorateInfo(unittest.expectedFailure, 'TestDecomp', 'test_quick',
-                            dtypes=(torch.int16, torch.int32, torch.int64), device_type="cuda"),
+                            dtypes=(torch.int16, torch.int32, torch.int64), device_type="cuda", active_if=_LOGSPACE_XFAIL_ACTIVE),
                DecorateInfo(unittest.expectedFailure, 'TestDecomp', 'test_comprehensive',
-                            dtypes=(torch.int16, torch.int32, torch.int64), device_type="cuda"),
+                            dtypes=(torch.int16, torch.int32, torch.int64), device_type="cuda", active_if=_LOGSPACE_XFAIL_ACTIVE),
                # UserWarning: CUDA caching allocator reports a memory leak not verified by the driver API
                # in __main__.TestJitCUDA.test_variant_consistency_jit_logspace_cuda_complex64!
                # Caching allocator allocated memory was 0 and is now reported as 307200 on device 0.
@@ -15067,9 +15070,9 @@ op_db: list[OpInfo] = [
 
                # Off-by-one issue when casting floats to ints
                DecorateInfo(unittest.expectedFailure, 'TestDecomp', 'test_quick',
-                            dtypes=(torch.int16, torch.int32, torch.int64), device_type="cuda"),
+                            dtypes=(torch.int16, torch.int32, torch.int64), device_type="cuda", active_if=_LOGSPACE_XFAIL_ACTIVE),
                DecorateInfo(unittest.expectedFailure, 'TestDecomp', 'test_comprehensive',
-                            dtypes=(torch.int16, torch.int32, torch.int64), device_type="cuda"),
+                            dtypes=(torch.int16, torch.int32, torch.int64), device_type="cuda", active_if=_LOGSPACE_XFAIL_ACTIVE),
                # UserWarning: CUDA caching allocator reports a memory leak not verified by the driver API
                # in __main__.TestJitCUDA.test_variant_consistency_jit_logspace_cuda_complex64!
                # Caching allocator allocated memory was 0 and is now reported as 307200 on device 0.
@@ -24566,13 +24569,13 @@ python_ref_db = [
             # Off-by-one issue when casting floats to ints
             DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_python_ref_torch_fallback',
                          dtypes=(torch.int16, torch.int32, torch.int64),
-                         device_type="cuda"),
+                         device_type="cuda", active_if=_LOGSPACE_XFAIL_ACTIVE),
             DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_python_ref',
                          dtypes=(torch.int16, torch.int32, torch.int64),
-                         device_type="cuda"),
+                         device_type="cuda", active_if=_LOGSPACE_XFAIL_ACTIVE),
             DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_python_ref_executor',
                          dtypes=(torch.int16, torch.int32, torch.int64),
-                         device_type="cuda"),
+                         device_type="cuda", active_if=_LOGSPACE_XFAIL_ACTIVE),
             # https://github.com/intel/torch-xpu-ops/pull/2483
             DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_python_ref_torch_fallback',
                          dtypes=(torch.int16, torch.int32, torch.int64),
@@ -24603,19 +24606,17 @@ python_ref_db = [
             # Off-by-one issue when casting floats to ints
             DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_python_ref_torch_fallback',
                          dtypes=(torch.int16, torch.int32, torch.int64),
-                         device_type="cuda"),
-            DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_python_ref',
-                         dtypes=(torch.int16, torch.int32, torch.int64),
-                         device_type="cuda"),
+                         device_type="cuda", active_if=_LOGSPACE_XFAIL_ACTIVE),
             DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_python_ref_executor',
                          dtypes=(torch.int16, torch.int32, torch.int64),
-                         device_type="cuda"),
+                         device_type="cuda", active_if=_LOGSPACE_XFAIL_ACTIVE),
             # TODO copy doesn't have prim refs
             DecorateInfo(
                 unittest.expectedFailure, 'TestCommon', 'test_python_ref',
                 dtypes=(
                     torch.float32, torch.float64, torch.float16, torch.complex64,
-                    torch.complex128, torch.bfloat16, torch.int8, torch.uint8
+                    torch.complex128, torch.bfloat16,
+                    torch.int16, torch.int32, torch.int64, torch.int8, torch.uint8
                 ),
                 device_type="cuda"
             ),
