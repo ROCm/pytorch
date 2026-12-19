@@ -381,7 +381,7 @@ def _warn_flatten_optimization_not_possible(
     elif reason == "uneven_tensor_shape":
         reason_msg = (
             " Unfortunately, because the tensor dimension is not evenly divisible by the product of "
-            "the mesh dim sizes that would need to be flattened for the optimization to work, it can not be optimized.",
+            "the mesh dim sizes that would need to be flattened for the optimization to work, it can not be optimized."
         )
     elif reason == "non_ascending_mesh_dims":
         reason_msg = (
@@ -483,7 +483,7 @@ def _optimize_transform_infos(
         - failure_reason is None if successful, or one of:
           - "too_few_transforms": Less than 2 transforms provided
           - "no_flattened_mesh": No flattened mesh exists for the required dimensions
-          - "uneven_tensor_shape": For reduce_scatter, tensor dim not evenly divisible
+          - "uneven_tensor_shape": For all_gather / reduce_scatter, tensor dim not evenly divisible
         """
         if len(infos) < 2:
             return None, "too_few_transforms"
@@ -526,22 +526,24 @@ def _optimize_transform_infos(
         # The outermost transform has the largest logical_shape on the affected
         # tensor dimension (least divided by prior shards).
         src, dst = first_placements
-        if comm_type == "all_gather":
-            # S->R (all_gather): affected dim is the source shard dim
-            affected_dim = cast(Shard, src).dim
-            outermost_info = max(infos, key=lambda x: x.logical_shape[affected_dim])
-        elif comm_type == "reduce_scatter":
-            affected_dim = cast(Shard, dst).dim
+        if comm_type in ("all_gather", "reduce_scatter"):
+            # all_gather (S->R): affected dim is the source shard dim.
+            # reduce_scatter (P->S): affected dim is the destination shard dim.
+            affected_dim = (
+                cast(Shard, src).dim
+                if comm_type == "all_gather"
+                else cast(Shard, dst).dim
+            )
             outermost_info = max(infos, key=lambda x: x.logical_shape[affected_dim])
             tensor_dim_size = outermost_info.logical_shape[affected_dim]
             effective_shard_mesh_size = math.prod(
                 device_mesh.size(info.mesh_dim) for info in infos
             )
-            # For reduce_scatter (Partial -> Shard), we cannot flatten if the tensor
-            # dimension is not evenly divisible by the flattened mesh size.
-            # The effective size is the product of mesh sizes for dims being transformed
-            # (not all dims with matching placement - intervening shards are already
-            # accounted for in logical_shape).
+            # Flattening uneven shards can shift padded rows and corrupt data,
+            # so fall back to sequential collectives when the split is uneven.
+            # The effective size is the product of mesh sizes for dims being
+            # transformed (not all dims with matching placement - intervening
+            # shards are already accounted for in logical_shape).
             if tensor_dim_size % effective_shard_mesh_size != 0:
                 return None, "uneven_tensor_shape"
         elif comm_type == "all_reduce":
@@ -773,6 +775,12 @@ class DTensorRedistributePlanner:
         Generate a string representation of the sequence of state transitions
         (placements and shard orders) as described by the given transform_info.
 
+        If use_strided_shard_as_shard_order is set and the source or the
+        target cannot be normalized into a shard order (the planner then falls
+        back to a greedy plan built from the raw placements), the plan is
+        stringified on the raw placements instead of raising. Other errors
+        (e.g. a plan that does not match its source) still raise.
+
         Args:
             mesh: The DeviceMesh used for the redistribution.
             transform_infos: A sequence of _TransformInfo objects describing each
@@ -792,12 +800,70 @@ class DTensorRedistributePlanner:
             raise AssertionError(
                 f"dimensions mismatch {len(src_placement)} vs {mesh.ndim}"
             )
+        placement, shard_order = src_placement, src_shard_order
+        literal = False
         if use_strided_shard_as_shard_order:
-            src_placement, src_shard_order = (
-                DTensorSpec._normalize_placements_into_shard_order(
-                    src_placement, mesh, use_strided_shard_as_shard_order=True
+            try:
+                placement, shard_order = (
+                    DTensorSpec._normalize_placements_into_shard_order(
+                        src_placement, mesh, use_strided_shard_as_shard_order=True
+                    )
                 )
+                # A target that is not a shard order makes the planner fall
+                # back to a greedy plan on the raw placements, which need not
+                # undo mesh dims in shard order.
+                DTensorSpec._normalize_placements_into_shard_order(
+                    DTensorRedistributePlanner._final_placements(
+                        transform_infos, src_placement
+                    ),
+                    mesh,
+                    use_strided_shard_as_shard_order=True,
+                )
+            except _StridedShardNotDecodableError:
+                literal = True
+        if literal:
+            # The source or target is not a shard order. This is only a debug
+            # trace, so show the raw placements step by step instead of raising.
+            return DTensorRedistributePlanner._stringify_transform_infos_impl(
+                transform_infos, src_placement, None, literal=True
             )
+        return DTensorRedistributePlanner._stringify_transform_infos_impl(
+            transform_infos, placement, shard_order
+        )
+
+    @staticmethod
+    def _final_placements(
+        transform_infos: Sequence[_TransformInfo],
+        src_placement: tuple[Placement, ...],
+    ) -> tuple[Placement, ...]:
+        """The placements after applying transform_infos to src_placement."""
+        placements = list(src_placement)
+        for transform_info in transform_infos:
+            for mesh_dim in DTensorRedistributePlanner._transform_mesh_dims(
+                transform_info
+            ):
+                placements[mesh_dim] = transform_info.src_dst_placements[1]
+        return tuple(placements)
+
+    @staticmethod
+    def _transform_mesh_dims(transform_info: _TransformInfo) -> tuple[int, ...]:
+        if isinstance(transform_info, _FlattenedTransformInfo):
+            return transform_info.original_mesh_dims
+        return (transform_info.mesh_dim,)
+
+    @staticmethod
+    def _stringify_transform_infos_impl(
+        transform_infos: Sequence[_TransformInfo],
+        src_placement: tuple[Placement, ...],
+        src_shard_order: ShardOrder | None,
+        literal: bool = False,
+    ) -> str:
+        """Replay transform_infos from src_placement and stringify each state.
+
+        With literal=True, only the placements are replayed and each state
+        shows its default shard order, so plans that do not follow a shard
+        order can still be stringified.
+        """
         if src_shard_order is None:
             src_shard_order = DTensorSpec.compute_default_shard_order(src_placement)
         cur_placement = list(src_placement)
@@ -816,13 +882,24 @@ class DTensorRedistributePlanner:
         for transform_info in transform_infos:
             is_flattened = isinstance(transform_info, _FlattenedTransformInfo)
 
-            _update_shard_order_and_placements(
-                transform_info, cur_placement, shard_order_dict
-            )
+            if literal:
+                for mesh_dim in DTensorRedistributePlanner._transform_mesh_dims(
+                    transform_info
+                ):
+                    cur_placement[mesh_dim] = transform_info.src_dst_placements[1]
+                new_shard_order = DTensorSpec.compute_default_shard_order(
+                    tuple(cur_placement)
+                )
+            else:
+                _update_shard_order_and_placements(
+                    transform_info, cur_placement, shard_order_dict
+                )
+                new_shard_order = DTensorRedistributePlanner._dict_to_ShardOrder(
+                    shard_order_dict
+                )
 
             new_state = DTensorRedistributePlanner.DistState(
-                tuple(cur_placement),
-                DTensorRedistributePlanner._dict_to_ShardOrder(shard_order_dict),
+                tuple(cur_placement), new_shard_order
             )
             state_list.append(new_state)
             is_flattened_list.append(is_flattened)
