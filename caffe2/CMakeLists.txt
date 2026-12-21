@@ -1529,13 +1529,45 @@ if(USE_ROCM)
         # librocshmem.a. Passing them with -Xoffload-linker duplicates symbols
         # across archs in multi-arch builds, so package one image per arch
         # and embed it in a host object instead.
+        # In host-asan, librocshmem.a already carries plain <arch> offload
+        # images (without :xnack+), so skip any arch already present in the
+        # archive to avoid duplicate device symbols at link time.
         if(USE_ASAN)
-          # One --image per arch with a bitcode file; skip duplicate arches.
+          set(_rocshmem_archive "${ROCM_PATH}/lib/librocshmem.a")
+          set(_rocshmem_archive_arches)
+          find_program(_rocshmem_objdump llvm-objdump
+            HINTS "${ROCM_PATH}/lib/llvm/bin" "${ROCM_PATH}/llvm/bin")
+          if(_rocshmem_objdump AND EXISTS "${_rocshmem_archive}")
+            execute_process(
+              COMMAND "${_rocshmem_objdump}" --offloading "${_rocshmem_archive}"
+              OUTPUT_VARIABLE _rocshmem_offloading_out
+              ERROR_QUIET
+              RESULT_VARIABLE _rocshmem_objdump_rc)
+            if(_rocshmem_objdump_rc EQUAL 0)
+              string(REGEX MATCHALL "arch[ \t]+[^\r\n]+" _rocshmem_arch_lines
+                "${_rocshmem_offloading_out}")
+              foreach(_arch_line ${_rocshmem_arch_lines})
+                string(REGEX REPLACE "^arch[ \t]+" "" _arch_found "${_arch_line}")
+                string(STRIP "${_arch_found}" _arch_found)
+                list(APPEND _rocshmem_archive_arches "${_arch_found}")
+              endforeach()
+              list(REMOVE_DUPLICATES _rocshmem_archive_arches)
+            endif()
+          endif()
+
+          # One --image per arch with a bitcode file; skip duplicate arches
+          # and arches already supplied by librocshmem.a.
           set(_rocshmem_bc_images)
           set(_rocshmem_bc_arches)
           set(_rocshmem_bc_files)
           foreach(_arch ${_torch_rocshmem_build_arches})
             if(_arch IN_LIST _rocshmem_bc_arches)
+              continue()
+            endif()
+            if(_arch IN_LIST _rocshmem_archive_arches)
+              message(STATUS
+                "rocSHMEM archive already provides device code for ${_arch}; "
+                "skipping ASAN bitcode anchor")
               continue()
             endif()
             # Drop target-ID suffix (e.g. :xnack+); bitcode names use base arch.
