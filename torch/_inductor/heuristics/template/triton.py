@@ -41,6 +41,7 @@ from ...utils import (
     get_default_kpack,
     get_num_sms,
     get_tma_workspace_arg,
+    is_gfx1250_arch,
     rocm_gfx_arch,
     tdm_descriptor_row_major,
     TMA_DESCRIPTOR_SIZE,
@@ -1105,6 +1106,11 @@ class BaseConfigHeuristic(metaclass=BaseHeuristicSingleton):
 
         return scaled_configs
 
+    def _lds_operand_padding_bytes(self, operand_bytes: int) -> int:
+        """Shared memory the backend adds to ``operand_bytes`` of GEMM operand
+        tiles, beyond the tiles themselves."""
+        return 0
+
     # Estimate theoretical maximum shared memory
     def get_shared_memory_estimation(
         self,
@@ -1117,6 +1123,7 @@ class BaseConfigHeuristic(metaclass=BaseHeuristicSingleton):
             gemm_config.block_m * gemm_config.block_k
             + gemm_config.block_n * gemm_config.block_k
         )
+        shared_mem_loads += self._lds_operand_padding_bytes(shared_mem_loads)
 
         # Extra bytes to account for barriers in boundary conditions
         extra_bytes = 128
@@ -2049,6 +2056,19 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
         for c in configs:
             c.num_stages = self.default_num_stages
         return super()._filter_configs(configs)
+
+    def _lds_operand_padding_bytes(self, operand_bytes: int) -> int:
+        # Upper bounds on the padding Triton's AMD backend adds to LDS operand
+        # tiles against bank conflicts (composePaddedLayout in Triton's
+        # third_party/amd/lib/TritonAMDGPUTransforms/Utility.cpp): 32 bytes
+        # per 256-byte interval on gfx1250, 64 per 1024 on gfx950 (async copy
+        # only). Other targets use unpadded layouts.
+        arch = rocm_gfx_arch()
+        if is_gfx1250_arch(arch):
+            return operand_bytes // 8
+        if arch == "gfx950":
+            return operand_bytes // 16
+        return 0
 
     def _finalize_mm_configs(
         self,
