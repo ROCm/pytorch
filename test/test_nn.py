@@ -6,6 +6,7 @@ import ctypes
 import ctypes.util
 import math
 import random
+import time
 import unittest
 import io
 import itertools
@@ -12718,22 +12719,36 @@ class TestNNDeviceType(NNTestCase):
         return channels >= (3 if channels_last and mask[0] else 32)
 
     def _check_grid_sampler_2d_backward_kernels(self, channel_lane, cases):
-        # Short, repeated Kineto sessions can miss individual launches on ROCm.
-        # Record each group on one stream. Profiler events are ordered by start
-        # time, so each backward must produce exactly one kernel in case order.
+        # ROCm can deliver kernel records after the profiler stops, so a session
+        # can miss launches. Match each kernel to the op that launched it, and
+        # profile again only the cases whose record is missing, waiting for late
+        # records before the profiler stops.
         if not torch.autograd.kineto_available():
             self.skipTest(f"{len(cases)} kernel checks need GPU kernel events (Kineto)")
-        torch.cuda.synchronize()
-        with self._rocm_channel_lane(channel_lane), torch.profiler.profile() as prof:
-            for args, _, _ in cases:
-                torch.ops.aten.grid_sampler_2d_backward.default(*args)
+        pending = cases
+        for wait in (0, 0.05, 0.2, 1):
             torch.cuda.synchronize()
-        kernels = [e.name for e in prof.events()
-                   if e.device_type == torch.autograd.DeviceType.CUDA
-                   and "grid_sampler_2d_backward_kernel" in e.name]
-        self.assertEqual(len(kernels), len(cases), msg="Expected one backward kernel per grid sample")
-        for kernel, (_, expect_channel, msg) in zip(kernels, cases):
-            self.assertEqual("rocm_channel_lane" in kernel, expect_channel, msg=msg)
+            with self._rocm_channel_lane(channel_lane), torch.profiler.profile() as prof:
+                for args, _, _ in pending:
+                    torch.ops.aten.grid_sampler_2d_backward.default(*args)
+                torch.cuda.synchronize()
+                time.sleep(wait)
+            events = prof.events()
+            ops = [e.id for e in events if e.name == "aten::grid_sampler_2d_backward"]
+            self.assertEqual(len(ops), len(pending))
+            kernels = {e.linked_correlation_id: e.name for e in events
+                       if e.device_type == torch.autograd.DeviceType.CUDA
+                       and "grid_sampler_2d_backward_kernel" in e.name}
+            missing = []
+            for op, case in zip(ops, pending):
+                if op in kernels:
+                    self.assertEqual("rocm_channel_lane" in kernels[op], case[1], msg=case[2])
+                else:
+                    missing.append(case)
+            pending = missing
+            if not pending:
+                return
+        self.fail(f"no kernel record for {len(pending)} of {len(cases)} cases: {[c[2] for c in pending]}")
 
     @onlyCUDA
     @skipCUDAIfNotRocm
