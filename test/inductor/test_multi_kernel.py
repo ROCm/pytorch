@@ -180,6 +180,25 @@ class MultiKernelTest(TestCase):
 
         self.assertEqual(events, ["lock_enter", "lock_exit"])
 
+    def test_template_benchmark_grid_uses_hint_override(self):
+        from torch._dynamo.source import ConstantSource
+        from torch._inductor.select_algorithm import TritonTemplateKernel
+        from torch._inductor.sizevars import SizeVarAllocator
+        from torch._inductor.virtualized import V
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        m = shape_env.create_symbol(4096, ConstantSource("m"))
+        kernel = SimpleNamespace(
+            grid_fn=lambda m, n, meta: (m, n, 1),
+            call_sizes=[m, 4096],
+            meta={},
+            hint_override=64,
+        )
+        with V.set_graph_handler(SimpleNamespace(sizevars=SizeVarAllocator(shape_env))):
+            grid = TritonTemplateKernel.kernel_benchmark_extra_args(kernel)
+        self.assertEqual(grid, ["64", "4096", "1"])
+
     def test_softmax(self, expect_multi_kernel=True):
         x = torch.rand(2, 1024).to(GPU_TYPE)
         ref = torch.softmax(x, -1)
