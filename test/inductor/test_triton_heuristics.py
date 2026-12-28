@@ -37,7 +37,10 @@ except ImportError:
     raise unittest.SkipTest("requires triton")  # noqa: B904
 
 from torch._inductor import config
-from torch._inductor.heuristics.triton_codegen.pointwise import _GFX1250_POINTWISE_2D
+from torch._inductor.heuristics.triton_codegen.pointwise import (
+    _GFX1250_POINTWISE_1D,
+    _GFX1250_POINTWISE_2D,
+)
 from torch._inductor.heuristics.triton_codegen.reduction import _GFX1250_REDUCTION
 from torch._inductor.runtime.hints import (
     AttrsDescriptorWrapper,
@@ -1707,6 +1710,54 @@ class TestGfx1250MeasuredConfigs(TestCase):
                 type="hip", index=0, multi_processor_count=256, cc=cc, warp_size=32
             )
         }
+
+    @parametrize(
+        "cc, max_autotune, xnumel, atomic_add, uses_table",
+        [
+            subtest(
+                ("gfx1250-strict", True, 2**24, False, True), name="gfx1250_strict"
+            ),
+            subtest(
+                ("gfx1250-strict", True, 2**23, False, False),
+                name="gfx1250_strict_below_min_size_hint",
+            ),
+            subtest(
+                ("gfx1250-strict", True, 2**24, True, False),
+                name="gfx1250_strict_with_atomic_add",
+            ),
+            subtest(
+                ("gfx1250-strict", False, 2**24, False, False),
+                name="gfx1250_strict_without_max_autotune",
+            ),
+            subtest(("gfx942", True, 2**24, False, False), name="gfx942"),
+        ],
+    )
+    @runOnRocm
+    def test_pointwise_1d_table(self, cc, max_autotune, xnumel, atomic_add, uses_table):
+        size_hints = {"x": xnumel}
+        configs = pointwise(
+            size_hints,
+            triton_meta=self._triton_meta(cc),
+            inductor_meta={
+                "max_autotune_pointwise": max_autotune,
+                "atomic_add_found": atomic_add,
+            },
+            return_configs=True,
+        )
+        table = [
+            triton_config(
+                size_hints,
+                xblock,
+                num_warps=num_warps,
+                num_stages=1,
+                warp_size=32,
+            )
+            for xblock, num_warps in _GFX1250_POINTWISE_1D
+        ]
+        if uses_table:
+            self.assertEqual(configs, table)
+        else:
+            self.assertNotEqual(configs, table)
 
     @parametrize(
         "cc, max_autotune, uses_table",

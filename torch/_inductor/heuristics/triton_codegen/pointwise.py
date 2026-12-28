@@ -50,7 +50,12 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
         n = len(size_hints)
         if n == 1:
             return self._configs_1d(
-                size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
+                size_hints,
+                bs,
+                hinted_configs,
+                triton_config_fn,
+                inductor_meta,
+                triton_meta,
             )
         if n == 2:
             return self._configs_2d(
@@ -69,7 +74,13 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
         raise NotImplementedError(f"size_hints: {size_hints}")
 
     def _configs_1d(
-        self, size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
+        self,
+        size_hints,
+        bs,
+        hinted_configs,
+        triton_config_fn,
+        inductor_meta,
+        triton_meta=None,
     ):
         if not inductor_meta.get("autotune_pointwise", True) and not (
             inductor_meta.get("max_autotune")
@@ -149,6 +160,18 @@ def _gfx1250_pointwise_device(
     return _gfx1250_max_autotune_device(inductor_meta, triton_meta)
 
 
+# (XBLOCK, num_warps), each with num_stages=1.
+_GFX1250_POINTWISE_1D = (
+    (4096, 8),
+    (8192, 8),
+    (256, 2),
+    (4096, 2),
+    (2048, 4),
+)
+# The list above is slower than Inductor's 1D configs on kernels whose size hint
+# (the element count rounded up to a power of two) is smaller than this.
+_GFX1250_POINTWISE_1D_MIN_SIZE_HINT = 2**24
+
 # (XBLOCK, YBLOCK, num_warps), each with num_stages=1.
 _GFX1250_POINTWISE_2D = (
     (4, 1024, 8),
@@ -167,10 +190,38 @@ class ROCmPointwiseHeuristic(PointwiseHeuristic):
     """
 
     def _configs_1d(
-        self, size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
+        self,
+        size_hints,
+        bs,
+        hinted_configs,
+        triton_config_fn,
+        inductor_meta,
+        triton_meta=None,
     ):
+        device = _gfx1250_pointwise_device(inductor_meta, triton_meta)
+        if (
+            device is not None
+            and size_hints["x"] >= _GFX1250_POINTWISE_1D_MIN_SIZE_HINT
+        ):
+            configs = _filter_measured_configs(
+                [
+                    triton_config_fn(
+                        size_hints, xblock, num_warps=num_warps, num_stages=1
+                    )
+                    for xblock, num_warps in _GFX1250_POINTWISE_1D
+                ],
+                inductor_meta,
+                device.warp_size_or_default,
+            )
+            if configs:
+                return configs
         configs = super()._configs_1d(
-            size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
+            size_hints,
+            bs,
+            hinted_configs,
+            triton_config_fn,
+            inductor_meta,
+            triton_meta,
         )
         if len(configs) > 1:
             configs.extend(
@@ -255,10 +306,21 @@ class XPUPointwiseHeuristic(PointwiseHeuristic):
     """Pointwise configs for XPU devices."""
 
     def _configs_1d(
-        self, size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
+        self,
+        size_hints,
+        bs,
+        hinted_configs,
+        triton_config_fn,
+        inductor_meta,
+        triton_meta=None,
     ):
         configs = super()._configs_1d(
-            size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
+            size_hints,
+            bs,
+            hinted_configs,
+            triton_config_fn,
+            inductor_meta,
+            triton_meta,
         )
         if len(configs) > 1:
             configs.append(
