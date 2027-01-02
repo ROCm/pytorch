@@ -28,6 +28,9 @@ set_property(CACHE KINETO_LIBRARY_TYPE PROPERTY STRINGS default shared static)
 option(KINETO_BUILD_TESTS "Build kineto unit tests" ON)
 option(KINETO_BUILD_BENCHMARKS "Build kineto benchmarks" OFF)
 option(KINETO_ENABLE_CUPTI_PM_SAMPLING "Build CUPTI PM sampling support" OFF)
+option(KINETO_ENABLE_PERFETTO "Build Perfetto .pftrace logger support" ON)
+option(KINETO_USE_SYSTEM_ZSTD
+  "Use system-provided zstd for the Perfetto .pftrace logger" OFF)
 
 # When Kineto is embedded in a larger project, that project's test runner
 # usually discovers C++ test binaries in the install tree rather than the
@@ -197,6 +200,11 @@ elseif(KINETO_BACKEND STREQUAL "xpu")
   get_filelist("get_libkineto_xpupti_srcs(with_api=False)" LIBKINETO_SRCS)
   message(STATUS " Building with xpupti")
 endif()
+if(KINETO_ENABLE_PERFETTO)
+  get_filelist("get_libkineto_perfetto_srcs()" PERFETTO_SRCS)
+  list(APPEND LIBKINETO_SRCS ${PERFETTO_SRCS})
+  message(STATUS " Building with Perfetto trace logger")
+endif()
 get_filelist("get_libkineto_public_headers()" LIBKINETO_PUBLIC_HEADERS)
 get_filelist("get_libkineto_api_srcs()" LIBKINETO_API_SRCS)
 
@@ -211,6 +219,11 @@ set(KINETO_DEFINITIONS "KINETO_NAMESPACE=libkineto")
 list(APPEND KINETO_DEFINITIONS "ENABLE_IPC_FABRIC")
 if(KINETO_ENABLE_CUPTI_PM_SAMPLING)
   list(APPEND KINETO_DEFINITIONS "HAS_CUPTI_PM_SAMPLING")
+endif()
+if(KINETO_ENABLE_PERFETTO)
+  list(APPEND KINETO_DEFINITIONS
+    "KINETO_HAS_PERFETTO"
+    "KINETO_PERFETTO_AMALGAMATED")
 endif()
 set(KINETO_COMPILE_OPTIONS)
 if(MSVC)
@@ -268,6 +281,71 @@ if(NOT TARGET fmt::fmt-header-only)
   message(STATUS "Kineto: FMT_SOURCE_DIR = ${FMT_SOURCE_DIR}")
 endif()
 
+if(KINETO_ENABLE_PERFETTO OR KINETO_BUILD_TESTS)
+  if(NOT TARGET nlohmann_json::nlohmann_json)
+    if(NOT NLOHMANN_SOURCE_DIR)
+      set(NLOHMANN_SOURCE_DIR "${PYTORCH_THIRDPARTY_DIR}/nlohmann"
+        CACHE STRING "nlohmann/json source directory")
+    endif()
+    set(JSON_BuildTests OFF CACHE INTERNAL "")
+    set(JSON_Install OFF CACHE INTERNAL "")
+    add_subdirectory("${NLOHMANN_SOURCE_DIR}" "${LIBKINETO_BINARY_DIR}/json")
+    message(STATUS "Kineto: NLOHMANN_SOURCE_DIR = ${NLOHMANN_SOURCE_DIR}")
+  endif()
+endif()
+
+if(KINETO_ENABLE_PERFETTO)
+  if(NOT TARGET perfetto_sdk)
+    if(NOT PERFETTO_SOURCE_DIR)
+      set(PERFETTO_SOURCE_DIR "${PYTORCH_THIRDPARTY_DIR}/perfetto"
+        CACHE STRING "Perfetto SDK amalgamation source directory")
+    endif()
+    add_subdirectory("${PERFETTO_SOURCE_DIR}" "${LIBKINETO_BINARY_DIR}/perfetto")
+    message(STATUS "Kineto: PERFETTO_SOURCE_DIR = ${PERFETTO_SOURCE_DIR}")
+  endif()
+
+  # PerfettoTraceLogger compresses packet batches with zstd.
+  if(KINETO_USE_SYSTEM_ZSTD)
+    find_path(ZSTD_INCLUDE_DIR zstd.h REQUIRED)
+    find_library(ZSTD_LIBRARY NAMES zstd zstd_static REQUIRED)
+    message(STATUS "Kineto: ZSTD_LIBRARY = ${ZSTD_LIBRARY}")
+  else()
+    if(NOT ZSTD_SOURCE_DIR)
+      set(ZSTD_SOURCE_DIR "${PYTORCH_THIRDPARTY_DIR}/zstd"
+        CACHE STRING "zstd source directory from submodules")
+    endif()
+    message(STATUS "Kineto: ZSTD_SOURCE_DIR = ${ZSTD_SOURCE_DIR}")
+    # Only the compressor is needed. Building it as an object library keeps it
+    # inside libkineto, so there is no extra archive to install or export.
+    # Do not trim it with ZSTD_EXCLUDE_*_BLOCK_COMPRESSOR: applications that
+    # link libkineto.a can resolve their own ZSTD_* calls to this copy, and
+    # would silently lose compression at higher levels.
+    file(GLOB KINETO_ZSTD_SRCS CONFIGURE_DEPENDS
+      "${ZSTD_SOURCE_DIR}/lib/common/*.c"
+      "${ZSTD_SOURCE_DIR}/lib/compress/*.c")
+    if(NOT KINETO_ZSTD_SRCS)
+      message(FATAL_ERROR
+        "zstd sources not found at ${ZSTD_SOURCE_DIR}. Run "
+        "`git submodule update --init third_party/zstd`, set ZSTD_SOURCE_DIR, "
+        "or use a system zstd: set USE_SYSTEM_ZSTD=ON when building PyTorch, "
+        "or KINETO_USE_SYSTEM_ZSTD=ON when building Kineto on its own.")
+    endif()
+    set(ZSTD_INCLUDE_DIR "${ZSTD_SOURCE_DIR}/lib")
+    add_library(kineto_zstd OBJECT ${KINETO_ZSTD_SRCS})
+    set_target_properties(kineto_zstd PROPERTIES
+      C_VISIBILITY_PRESET hidden
+      POSITION_INDEPENDENT_CODE ON)
+    # zstd marks its API as default-visibility. Clear that so the symbols are
+    # not exported from libtorch_cpu, where they could clash with other copies.
+    # ZSTD_TRACE=0 drops zstd's weak references to external tracing hooks.
+    target_compile_definitions(kineto_zstd PRIVATE
+      ZSTDLIB_VISIBLE=
+      ZSTDERRORLIB_VISIBLE=
+      ZSTD_TRACE=0)
+    target_compile_options(kineto_zstd PRIVATE $<IF:$<C_COMPILER_ID:MSVC>,/w,-w>)
+  endif()
+endif()
+
 message(STATUS " DYNOLOG_INCLUDE_DIR = ${DYNOLOG_INCLUDE_DIR}")
 message(STATUS " IPCFABRIC_INCLUDE_DIR = ${IPCFABRIC_INCLUDE_DIR}")
 
@@ -278,6 +356,21 @@ target_include_directories(kineto_base SYSTEM PUBLIC
       $<BUILD_INTERFACE:${DYNOLOG_INCLUDE_DIR}>
       $<BUILD_INTERFACE:${IPCFABRIC_INCLUDE_DIR}>)
 target_link_libraries(kineto_base PRIVATE $<BUILD_INTERFACE:fmt::fmt-header-only>)
+if(KINETO_ENABLE_PERFETTO)
+  target_include_directories(kineto_base PRIVATE
+      $<BUILD_INTERFACE:${LIBKINETO_DIR}/protos/generated>)
+  target_link_libraries(kineto_base PUBLIC
+      $<BUILD_INTERFACE:perfetto_sdk>)
+  target_link_libraries(kineto_base PRIVATE
+      $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>)
+  target_include_directories(kineto_base SYSTEM PRIVATE "${ZSTD_INCLUDE_DIR}")
+  # Unit tests link kineto_base directly, so it has to carry zstd as well.
+  if(TARGET kineto_zstd)
+    target_link_libraries(kineto_base INTERFACE $<TARGET_OBJECTS:kineto_zstd>)
+  else()
+    target_link_libraries(kineto_base INTERFACE "${ZSTD_LIBRARY}")
+  endif()
+endif()
 
 target_include_directories(kineto_api PUBLIC
       $<BUILD_INTERFACE:${LIBKINETO_DIR}>
@@ -330,11 +423,11 @@ elseif(KINETO_BACKEND STREQUAL "rocm")
         $<BUILD_INTERFACE:${ROCM_INCLUDE_DIRS}>)
   find_library(ROCPROF_LIBRARY NAMES librocprofiler-sdk.so HINTS
     ${ROCM_SOURCE_DIR}/lib)
-  target_link_libraries(kineto "${ROCPROF_LIBRARY}")
+  target_link_libraries(kineto PUBLIC "${ROCPROF_LIBRARY}")
   target_link_libraries(kineto_base PUBLIC "${ROCPROF_LIBRARY}")
   find_library(KINETO_HIP_LIBRARY NAMES libamdhip64.so HINTS
     ${ROCM_SOURCE_DIR}/lib)
-  target_link_libraries(kineto "${KINETO_HIP_LIBRARY}")
+  target_link_libraries(kineto PUBLIC "${KINETO_HIP_LIBRARY}")
   target_link_libraries(kineto_base PUBLIC "${KINETO_HIP_LIBRARY}")
 elseif(KINETO_BACKEND STREQUAL "xpu")
   # Bare form, not $<BUILD_INTERFACE:...>, because XPUPTI_INCLUDE_DIR is a
@@ -345,26 +438,33 @@ elseif(KINETO_BACKEND STREQUAL "xpu")
   target_include_directories(kineto_base SYSTEM PUBLIC ${XPUPTI_INCLUDE_DIR})
   target_link_libraries(kineto PRIVATE "${XPU_xpupti_LIBRARY}")
 endif()
+if(KINETO_ENABLE_PERFETTO)
+  target_link_libraries(kineto PRIVATE
+      perfetto_sdk
+      $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>)
+  if(TARGET kineto_zstd)
+    target_sources(kineto PRIVATE $<TARGET_OBJECTS:kineto_zstd>)
+  else()
+    target_link_libraries(kineto PRIVATE "${ZSTD_LIBRARY}")
+  endif()
+endif()
 target_compile_definitions(kineto PUBLIC "${KINETO_DEFINITIONS}")
 
 if(KINETO_BUILD_TESTS)
   if(NOT TARGET gtest)
+    if(NOT GOOGLETEST_SOURCE_DIR)
+      set(GOOGLETEST_SOURCE_DIR "${PYTORCH_THIRDPARTY_DIR}/googletest"
+        CACHE STRING "googletest source directory")
+    endif()
     set(INSTALL_GTEST OFF)
     set(TMP_BUILD_SHARED_LIBS "${BUILD_SHARED_LIBS}")
     set(BUILD_SHARED_LIBS OFF)
-    add_subdirectory("${PYTORCH_THIRDPARTY_DIR}/googletest"
+    add_subdirectory("${GOOGLETEST_SOURCE_DIR}"
                      "${LIBKINETO_BINARY_DIR}/googletest")
     set(BUILD_SHARED_LIBS "${TMP_BUILD_SHARED_LIBS}")
     if(KINETO_BACKEND STREQUAL "xpu")
       set_property(TARGET gtest PROPERTY POSITION_INDEPENDENT_CODE ON)
     endif()
-  endif()
-  if(NOT TARGET nlohmann_json)
-    set(JSON_BuildTests OFF CACHE INTERNAL "")
-    set(JSON_Install OFF CACHE INTERNAL "")
-    add_subdirectory(
-      "${PYTORCH_THIRDPARTY_DIR}/nlohmann"
-      "${LIBKINETO_BINARY_DIR}/json")
   endif()
   enable_testing()
   add_subdirectory(test)
@@ -380,6 +480,12 @@ endif()
 install(TARGETS kineto
   EXPORT kinetoLibraryConfig
   DESTINATION ${CMAKE_INSTALL_LIBDIR})
+
+if(KINETO_ENABLE_PERFETTO AND TARGET perfetto_sdk)
+  install(TARGETS perfetto_sdk
+    EXPORT kinetoLibraryConfig
+    DESTINATION ${CMAKE_INSTALL_LIBDIR})
+endif()
 
 install(FILES ${LIBKINETO_PUBLIC_HEADERS}
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/kineto")

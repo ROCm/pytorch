@@ -62,7 +62,8 @@ at::Tensor cudnn_convolution_backward_input(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   TORCH_CHECK(
       false,
       "cudnn_convolution_backward_input: ATen not compiled with cuDNN support");
@@ -78,7 +79,8 @@ at::Tensor cudnn_convolution_backward_weight(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   TORCH_CHECK(
       false,
       "cudnn_convolution_backward_weight: ATen not compiled with cuDNN support");
@@ -95,7 +97,8 @@ std::tuple<at::Tensor, at::Tensor> cudnn_convolution_backward(
     bool benchmark,
     bool deterministic,
     bool allow_tf32,
-    std::array<bool, 2> output_mask) {
+    std::array<bool, 2> output_mask,
+    at::MemoryFormat memory_format) {
   TORCH_CHECK(
       false,
       "cudnn_convolution_backward: ATen not compiled with cuDNN support");
@@ -126,7 +129,8 @@ at::Tensor cudnn_convolution_transpose_backward_input(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   TORCH_CHECK(
       false,
       "cudnn_convolution_transpose_backward: ATen not compiled with cuDNN support");
@@ -142,7 +146,8 @@ at::Tensor cudnn_convolution_transpose_backward_weight(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   TORCH_CHECK(
       false,
       "cudnn_convolution_transpose_backward_weight: ATen not compiled with cuDNN support");
@@ -160,7 +165,8 @@ std::tuple<at::Tensor, at::Tensor> cudnn_convolution_transpose_backward(
     bool benchmark,
     bool deterministic,
     bool allow_tf32,
-    std::array<bool, 2> output_mask) {
+    std::array<bool, 2> output_mask,
+    at::MemoryFormat memory_format) {
   TORCH_CHECK(
       false,
       "cudnn_convolution_transpose_backward: ATen not compiled with cuDNN support");
@@ -176,7 +182,8 @@ void raw_cudnn_convolution_forward_out(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   TORCH_CHECK(
       false,
       "raw_cudnn_convolution_forward_out: ATen not compiled with cuDNN support");
@@ -192,7 +199,8 @@ void raw_cudnn_convolution_backward_input_out(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   TORCH_CHECK(
       false,
       "raw_cudnn_convolution_backward_input_out: ATen not compiled with cuDNN support");
@@ -208,7 +216,8 @@ void raw_cudnn_convolution_backward_weight_out(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   TORCH_CHECK(
       false,
       "raw_cudnn_convolution_backward_weight_out: ATen not compiled with cuDNN support");

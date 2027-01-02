@@ -747,7 +747,7 @@ static void check_shape_forward(const at::Tensor& input,
     }
 
     for (const auto i : c10::irange(2, k)) {
-      // T could be int64_t or SymInt, Specialized numeric_limts<SymInt> in c10/core/SymInt.h
+      // T could be int64_t or SymInt, Specialized numeric_limits<SymInt> in c10/core/SymInt.h
       TORCH_CHECK(padding[i-2] <= (std::numeric_limits<T>::max() - padding[i-2]),
                   "Given padding=", padding[i-2], " at dimension ", i-2, " , expected padding to be at most ",
                   (std::numeric_limits<T>::max() / 2));
@@ -2175,7 +2175,7 @@ std::tuple<Tensor, Tensor, Tensor> convolution_backward(
           output_mask[1] ? input.contiguous(backend_memory_format) : input,
           grad_output, weight, params.padding, params.stride,
           params.dilation, params.groups, params.benchmark, params.deterministic, params.allow_tf32,
-          input_weight_output_mask);
+          input_weight_output_mask, backend_memory_format);
       break;
     }
     case ConvBackend::Mps:
@@ -2215,7 +2215,7 @@ std::tuple<Tensor, Tensor, Tensor> convolution_backward(
         output_mask[1] ? input.contiguous(backend_memory_format) : input,
         grad_output, weight, params.padding, params.output_padding,
         params.stride, params.dilation, params.groups, params.benchmark, params.deterministic, params.allow_tf32,
-        input_weight_output_mask);
+        input_weight_output_mask, backend_memory_format);
       break;
     }
     case ConvBackend::Empty:
@@ -2257,23 +2257,32 @@ std::tuple<Tensor, Tensor, Tensor> convolution_backward(
       std::tie(backend_grad_input, backend_grad_weight, backend_grad_bias) =
         miopen_convolution_backward_stub(
           input.device().type(),
-          input.contiguous(backend_memory_format), grad_output, weight, params.padding, params.stride,
-          params.dilation, params.groups, params.benchmark, params.deterministic, output_mask);
+          // Only make input contiguous when it is necessary for the backwards computation
+          output_mask[1] ? input.contiguous(backend_memory_format) : input,
+          grad_output, weight, params.padding, params.stride,
+          params.dilation, params.groups, params.benchmark, params.deterministic, output_mask,
+          backend_memory_format);
       break;
     case ConvBackend::MiopenDepthwise:
       std::tie(backend_grad_input, backend_grad_weight, backend_grad_bias) =
           miopen_depthwise_convolution_backward_stub(
             input.device().type(),
-            input.contiguous(backend_memory_format), grad_output, weight, params.padding, params.stride,
-            params.dilation, params.groups, params.benchmark, params.deterministic, output_mask);
+            // Only make input contiguous when it is necessary for the backwards computation
+            output_mask[1] ? input.contiguous(backend_memory_format) : input,
+            grad_output, weight, params.padding, params.stride,
+            params.dilation, params.groups, params.benchmark, params.deterministic, output_mask,
+            backend_memory_format);
       break;
     case ConvBackend::MiopenTranspose:
       check_input_same_type_as_parameters(input, weight);
       std::tie(backend_grad_input, backend_grad_weight, backend_grad_bias) =
         miopen_convolution_transpose_backward_stub(
           input.device().type(),
-          input.contiguous(backend_memory_format), grad_output, weight, params.padding, params.output_padding,
-          params.stride, params.dilation, params.groups, params.benchmark, params.deterministic, output_mask);
+          // Only make input contiguous when it is necessary for the backwards computation
+          output_mask[1] ? input.contiguous(backend_memory_format) : input,
+          grad_output, weight, params.padding, params.output_padding,
+          params.stride, params.dilation, params.groups, params.benchmark, params.deterministic, output_mask,
+          backend_memory_format);
       break;
     case ConvBackend::Mkldnn:
       TORCH_CHECK(!weight.is_mkldnn(),

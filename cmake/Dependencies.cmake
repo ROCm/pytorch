@@ -1825,15 +1825,20 @@ if(USE_KINETO)
   # runner looks for C++ tests.
   set(KINETO_INSTALL_TESTS ${INSTALL_TEST} CACHE BOOL "" FORCE)
   set(KINETO_TEST_INSTALL_DIR "test" CACHE STRING "" FORCE)
+  set(KINETO_USE_SYSTEM_ZSTD ${USE_SYSTEM_ZSTD} CACHE BOOL "" FORCE)
 
-  # Kineto's tests link nlohmann_json. Create the target from PyTorch's copy
-  # so Kineto skips adding its own; both pin the same version. This mirrors
-  # how fmt is already shared with Kineto above.
-  if(KINETO_BUILD_TESTS AND NOT TARGET nlohmann_json)
+  # Kineto (output_perfetto and unit tests) links nlohmann_json and
+  # perfetto_sdk. Create both targets from PyTorch's copies so Kineto (and
+  # torch_cpu's cuspy_pftrace.cpp) share a single instance of each.
+  if(NOT TARGET nlohmann_json::nlohmann_json)
     set(JSON_BuildTests OFF CACHE INTERNAL "")
     set(JSON_Install OFF CACHE INTERNAL "")
     add_subdirectory("${CAFFE2_THIRD_PARTY_ROOT}/nlohmann"
                      "${CMAKE_BINARY_DIR}/third_party/nlohmann")
+  endif()
+  if(NOT TARGET perfetto_sdk)
+    add_subdirectory("${CAFFE2_THIRD_PARTY_ROOT}/perfetto"
+                     "${CMAKE_BINARY_DIR}/third_party/perfetto")
   endif()
 
   message(STATUS "Configuring Kineto dependency:")
@@ -1871,6 +1876,9 @@ if(USE_KINETO)
   endif()
   list(APPEND Caffe2_DEPENDENCY_LIBS kineto)
   string(APPEND CMAKE_CXX_FLAGS " -DUSE_KINETO")
+  if(USE_MPS)
+    string(APPEND CMAKE_OBJCXX_FLAGS " -DUSE_KINETO")
+  endif()
   # Propagate the backend macro globally so PyTorch TUs outside torch_cpu's
   # link closure (e.g. torch_python) see it. torch_cpu links kineto PRIVATE,
   # so kineto's own PUBLIC HAS_* compile-def doesn't reach those TUs.
