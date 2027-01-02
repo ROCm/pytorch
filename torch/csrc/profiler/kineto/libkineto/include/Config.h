@@ -87,6 +87,10 @@ class Config : public AbstractConfig {
     return rocprofDispatchRecordWait_;
   }
 
+  [[nodiscard]] std::chrono::milliseconds cuptiAcquireWait() const {
+    return cuptiAcquireWait_;
+  }
+
   // Whether this trace may trace any device. It covers the GPU tracer, which
   // never runs in a profiler registered without GPU support, and every child
   // profiler that traces a device, which must return no session from
@@ -346,6 +350,10 @@ class Config : public AbstractConfig {
   // records that are still in flight.
   std::chrono::milliseconds rocprofDispatchRecordWait_{20};
 
+  // Upper bound on how long the start of a trace waits for a CUPTI finalize
+  // or resubscribe that is running on another thread. 0 means not at all.
+  std::chrono::milliseconds cuptiAcquireWait_{250};
+
   // Lets a client keep a trace that requested no device activity away from
   // device tracers, which may be shared with other tools.
   bool deviceTracingEnabled_{true};
@@ -444,10 +452,9 @@ bool isDaemonEnvVarSet();
 bool& get_perfetto_trace_enabled();
 
 // Returns a reference to the Perfetto packet compression enabled flag.
-// When true, in-process Perfetto SDK tracing sessions configure
-// `TraceConfig.compression_type = COMPRESSION_TYPE_DEFLATE`, producing
-// a smaller .pftrace at the cost of some CPU. The Perfetto UI and
-// trace_processor decompress transparently.
+// When true, packets are written in zstd-compressed batches, producing a
+// smaller .pftrace at the cost of some CPU. Reading it requires Perfetto v58
+// or newer.
 bool& get_perfetto_packet_compression_enabled();
 
 } // namespace libkineto
